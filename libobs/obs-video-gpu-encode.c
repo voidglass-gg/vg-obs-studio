@@ -180,6 +180,7 @@ static void *gpu_encode_thread(void *data)
 
 				ept->pts = encoder->cur_pts;
 				ept->cts = tf.timestamp;
+				ept->raster_timestamp = tf.raster_timestamp;
 				ept->fer = fer_ts;
 			}
 

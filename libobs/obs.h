@@ -1728,6 +1728,10 @@ EXPORT obs_sceneitem_t *obs_scene_add(obs_scene_t *scene, obs_source_t *source);
 
 typedef void (*obs_scene_atomic_update_func)(void *, obs_scene_t *scene);
 EXPORT void obs_scene_atomic_update(obs_scene_t *scene, obs_scene_atomic_update_func func, void *data);
+/* Optional, synchronous observer of this scene after its items have actually drawn.
+ * Called under the graphics and scene video locks. */
+typedef void (*obs_scene_render_observer)(void *data, uint64_t composition_ns);
+EXPORT void obs_scene_set_render_observer(obs_scene_t *scene, obs_scene_render_observer observer, void *data);
 
 EXPORT void obs_sceneitem_addref(obs_sceneitem_t *item);
 EXPORT void obs_sceneitem_release(obs_sceneitem_t *item);
@@ -1974,6 +1978,9 @@ EXPORT bool obs_output_can_pause(const obs_output_t *output);
 
 /** Pauses the output (if the functionality is allowed by the output */
 EXPORT bool obs_output_pause(obs_output_t *output, bool pause);
+/* As obs_output_pause, with the actual encoder gate in the composition domain.
+ * Zero for a no-op, an unencoded output or a rejected transition. */
+EXPORT bool obs_output_pause_at(obs_output_t *output, bool pause, uint64_t *gate_ns);
 
 /** Returns whether output is paused */
 EXPORT bool obs_output_paused(const obs_output_t *output);

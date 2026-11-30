@@ -93,6 +93,8 @@ struct encoder_packet_time {
 	 * and packet interleaving.
 	 */
 	uint64_t pir;
+	/* Composition of the raster actually encoded, zero when unavailable. */
+	uint64_t raster_timestamp;
 };
 
 /** Encoder output packet */
@@ -140,6 +142,11 @@ struct encoder_packet {
 
 	/** Encoder from which the track originated from */
 	obs_encoder_t *encoder;
+	/* Audio sample zero and encoder presentation ticks before output rebasing. */
+	uint64_t audio_input_origin_ns;
+	int64_t audio_encoder_pts;
+	/* Actual retained input block containing this packet's first sample. */
+	uint64_t audio_sample_timestamp;
 };
 
 /** Encoder input frame */

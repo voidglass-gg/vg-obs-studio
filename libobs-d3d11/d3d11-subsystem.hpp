@@ -755,6 +755,12 @@ struct gs_vertex_shader : gs_shader {
 
 struct gs_duplicator : gs_obj {
 	ComPtr<IDXGIOutputDuplication> duplicator;
+	ComPtr<IDXGIOutput> output;
+	gs_monitor_info frame_info{};
+	gs_monitor_info previous_info{};
+	bool have_previous_info = false;
+	bool want_frame_info = false;
+	bool have_frame_info = false;
 	gs_texture_2d *texture;
 	bool hdr = false;
 	enum gs_color_space color_space = GS_CS_SRGB;
@@ -765,7 +771,7 @@ struct gs_duplicator : gs_obj {
 
 	void Start();
 
-	inline void Release() { duplicator.Release(); }
+	inline void Release() { duplicator.Release(); output.Release(); }
 
 	gs_duplicator(gs_device_t *device, int monitor_idx);
 	~gs_duplicator();

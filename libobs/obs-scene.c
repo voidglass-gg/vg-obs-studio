@@ -1084,6 +1084,8 @@ static void scene_video_render(void *data, gs_effect_t *effect)
 
 	gs_blend_state_pop();
 
+	if (scene->render_observer)
+		scene->render_observer(scene->render_observer_data, obs_get_video_frame_time());
 	video_unlock(scene);
 
 	for (size_t i = 0; i < remove_items.num; i++)
@@ -3150,6 +3152,16 @@ bool obs_scene_reorder_items(obs_scene_t *scene, obs_sceneitem_t *const *item_or
 	signal_reorder(scene->first_item);
 	obs_scene_release(scene);
 	return true;
+}
+
+void obs_scene_set_render_observer(obs_scene_t *scene, obs_scene_render_observer observer, void *data)
+{
+	if (!scene)
+		return;
+	video_lock(scene);
+	scene->render_observer = observer;
+	scene->render_observer_data = data;
+	video_unlock(scene);
 }
 
 void obs_scene_atomic_update(obs_scene_t *scene, obs_scene_atomic_update_func func, void *data)

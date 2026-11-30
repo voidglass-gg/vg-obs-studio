@@ -81,6 +81,9 @@ struct duplicator_capture {
 	bool capture_cursor;
 	bool force_sdr;
 	bool showing;
+	bool observe_draw;
+	bool drew_texture;
+	uint64_t draw_stamp;
 	LONG logged_width;
 	LONG logged_height;
 
@@ -422,12 +425,52 @@ static bool load_winrt_imports(struct winrt_exports *exports, void *module, cons
 
 extern bool graphics_uses_d3d11;
 
+/* Read immediately after drawing, under the scene's graphics lock. The
+ * descriptor belongs to the duplicated texture, including when it repeats. */
+static void frame_desktop(void *data, calldata_t *cd)
+{
+	struct duplicator_capture *c = data;
+	if (c->method != METHOD_DXGI)
+		return;
+	if (c->draw_stamp != obs_get_video_frame_time())
+		return;
+	gs_texture_t *texture = c->duplicator ? gs_duplicator_get_texture(c->duplicator) : NULL;
+	if (!texture) {
+		calldata_set_bool(cd, "unavailable", true);
+		return;
+	}
+	if (!c->drew_texture)
+		return;
+	struct gs_monitor_info info = {0};
+	if (!gs_duplicator_get_frame_info(c->duplicator, &info) || info.rotation_degrees != c->rot)
+		return;
+	const bool turned = c->rot % 180 != 0;
+	uint32_t w = gs_texture_get_width(texture), h = gs_texture_get_height(texture);
+	if (c->width != w || c->height != h || info.cx != (long)(turned ? h : w) ||
+	    info.cy != (long)(turned ? w : h))
+		return;
+	calldata_set_int(cd, "x", info.x);
+	calldata_set_int(cd, "y", info.y);
+	calldata_set_int(cd, "width", info.cx);
+	calldata_set_int(cd, "height", info.cy);
+}
+
+static void get_desktop_reader(void *data, calldata_t *cd)
+{
+	struct duplicator_capture *c = data;
+	c->observe_draw = true;
+	calldata_set_ptr(cd, "read", (void *)frame_desktop);
+	calldata_set_ptr(cd, "context", c);
+}
+
 static void *duplicator_capture_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct duplicator_capture *capture;
 
 	capture = bzalloc(sizeof(struct duplicator_capture));
 	capture->source = source;
+	proc_handler_add(obs_source_get_proc_handler(source),
+			 "void voidglass_get_desktop_reader(out ptr read, out ptr context)", get_desktop_reader, capture);
 
 	pthread_mutex_init(&capture->update_mutex, NULL);
 
@@ -627,6 +670,10 @@ static void duplicator_capture_render(void *data, gs_effect_t *unused)
 	UNUSED_PARAMETER(unused);
 
 	struct duplicator_capture *capture = data;
+	if (capture->observe_draw) {
+		capture->draw_stamp = obs_get_video_frame_time();
+		capture->drew_texture = false;
+	}
 
 	if (capture->method == METHOD_WGC) {
 		if (capture->capture_winrt) {
@@ -706,6 +753,7 @@ static void duplicator_capture_render(void *data, gs_effect_t *unused)
 
 		while (gs_effect_loop(opaque_effect, tech_name)) {
 			gs_draw_sprite(texture, 0, 0, 0);
+			capture->drew_texture = true;
 		}
 
 		if (rot != 0)

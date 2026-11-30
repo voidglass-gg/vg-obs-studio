@@ -37,7 +37,8 @@ void gs_duplicator::Start()
 {
 	ComPtr<IDXGIOutput5> output5;
 	ComPtr<IDXGIOutput1> output1;
-	ComPtr<IDXGIOutput> output;
+	have_frame_info = false;
+	have_previous_info = false;
 	HRESULT hr;
 
 	if (!get_monitor(device, idx, output.Assign()))
@@ -88,6 +89,38 @@ gs_duplicator::~gs_duplicator()
 }
 
 extern "C" {
+
+static bool describe_output(const DXGI_OUTPUT_DESC &desc, struct gs_monitor_info *info)
+{
+	switch (desc.Rotation) {
+	case DXGI_MODE_ROTATION_IDENTITY: info->rotation_degrees = 0; break;
+	case DXGI_MODE_ROTATION_ROTATE90: info->rotation_degrees = 90; break;
+	case DXGI_MODE_ROTATION_ROTATE180: info->rotation_degrees = 180; break;
+	case DXGI_MODE_ROTATION_ROTATE270: info->rotation_degrees = 270; break;
+	default: return false;
+	}
+	info->x = desc.DesktopCoordinates.left;
+	info->y = desc.DesktopCoordinates.top;
+	info->cx = desc.DesktopCoordinates.right - info->x;
+	info->cy = desc.DesktopCoordinates.bottom - info->y;
+	return desc.AttachedToDesktop && info->cx > 0 && info->cy > 0;
+}
+
+static bool physical_frame_info(IDXGIOutput *output, gs_monitor_info *info)
+{
+	// GetDesc virtualizes desktop coordinates on DPI-unaware threads.
+	DPI_AWARENESS_CONTEXT previous = nullptr;
+	if (GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) != DPI_AWARENESS_PER_MONITOR_AWARE) {
+		previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+		if (!previous)
+			return false;
+	}
+	DXGI_OUTPUT_DESC desc;
+	const bool valid = SUCCEEDED(output->GetDesc(&desc)) && describe_output(desc, info);
+	if (previous)
+		SetThreadDpiAwarenessContext(previous);
+	return valid;
+}
 
 EXPORT bool device_get_duplicator_monitor_info(gs_device_t *device, int monitor_idx, struct gs_monitor_info *info)
 {
@@ -283,6 +316,20 @@ EXPORT bool gs_duplicator_update_frame(gs_duplicator_t *d)
 	}
 
 	copy_texture(d, tex);
+	/* A pointer-only update or timeout must retain the desktop domain of the
+	 * previous pixels. Query the specific output that supplied this surface. */
+	if (d->want_frame_info && info.LastPresentTime.QuadPart) {
+		gs_monitor_info current{};
+		const bool valid = d->texture && physical_frame_info(d->output, &current);
+		const auto &prev = d->previous_info;
+		// A mode/placement transition may have occurred between presentation
+		// and acquisition. Resume mapping only on a subsequent desktop image.
+		d->have_frame_info = valid && d->have_previous_info && prev.x == current.x && prev.y == current.y &&
+				     prev.cx == current.cx && prev.cy == current.cy &&
+				     prev.rotation_degrees == current.rotation_degrees;
+		d->frame_info = d->previous_info = current;
+		d->have_previous_info = valid;
+	}
 	d->duplicator->ReleaseFrame();
 	d->updated = true;
 	return true;
@@ -291,6 +338,15 @@ EXPORT bool gs_duplicator_update_frame(gs_duplicator_t *d)
 EXPORT gs_texture_t *gs_duplicator_get_texture(gs_duplicator_t *duplicator)
 {
 	return duplicator->texture;
+}
+
+EXPORT bool gs_duplicator_get_frame_info(gs_duplicator_t *d, struct gs_monitor_info *info)
+{
+	d->want_frame_info = true;
+	if (!d->have_frame_info)
+		return false;
+	*info = d->frame_info;
+	return true;
 }
 
 EXPORT enum gs_color_space gs_duplicator_get_color_space(gs_duplicator_t *duplicator)

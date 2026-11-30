@@ -705,7 +705,7 @@ static bool get_first_video_encoder_index(const struct obs_output *output, size_
 	return false;
 }
 
-static bool obs_encoded_output_pause(obs_output_t *output, bool pause)
+static bool obs_encoded_output_pause(obs_output_t *output, bool pause, uint64_t *gate_ns)
 {
 	obs_encoder_t *venc[MAX_OUTPUT_VIDEO_ENCODERS];
 	obs_encoder_t *aenc[MAX_OUTPUT_AUDIO_ENCODERS];
@@ -791,6 +791,8 @@ static bool obs_encoded_output_pause(obs_output_t *output, bool pause)
 	success = true;
 
 fail:
+	if (success && gate_ns)
+		*gate_ns = closest_v_ts;
 	for (size_t i = MAX_OUTPUT_AUDIO_ENCODERS; i > 0; i--) {
 		if (aenc[i - 1]) {
 			pthread_mutex_unlock(&aenc[i - 1]->pause.mutex);
@@ -828,7 +830,14 @@ static bool obs_raw_output_pause(obs_output_t *output, bool pause)
 
 bool obs_output_pause(obs_output_t *output, bool pause)
 {
+	return obs_output_pause_at(output, pause, NULL);
+}
+
+bool obs_output_pause_at(obs_output_t *output, bool pause, uint64_t *gate_ns)
+{
 	bool success;
+	if (gate_ns)
+		*gate_ns = 0;
 
 	if (!obs_output_valid(output, "obs_output_pause"))
 		return false;
@@ -839,7 +848,7 @@ bool obs_output_pause(obs_output_t *output, bool pause)
 	if (os_atomic_load_bool(&output->paused) == pause)
 		return true;
 
-	success = flag_encoded(output) ? obs_encoded_output_pause(output, pause) : obs_raw_output_pause(output, pause);
+	success = flag_encoded(output) ? obs_encoded_output_pause(output, pause, gate_ns) : obs_raw_output_pause(output, pause);
 	if (success) {
 		os_atomic_set_bool(&output->paused, pause);
 		do_output_signal(output, pause ? "pause" : "unpause");
@@ -1681,6 +1690,19 @@ static bool add_caption(struct obs_output *output, struct encoder_packet *out)
 	return avc || hevc || av1;
 }
 
+static void notify_packet_callbacks(struct obs_output *output, struct encoder_packet *packet,
+				    struct encoder_packet_time *timing)
+{
+	pthread_mutex_lock(&output->pkt_callbacks_mutex);
+	for (size_t i = 0; i < output->pkt_callbacks.num; ++i) {
+		struct packet_callback *cb = &output->pkt_callbacks.array[i];
+		if (timing)
+			timing->pir = os_gettime_ns();
+		cb->packet_cb(output, packet, timing, cb->param);
+	}
+	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
+}
+
 static inline void send_interleaved(struct obs_output *output)
 {
 	struct encoder_packet out = output->interleaved_packets.array[0];
@@ -1747,14 +1769,7 @@ static inline void send_interleaved(struct obs_output *output)
 	 * each one. The caption track logic further above should
 	 * eventually migrate to the packet callback mechanism.
 	 */
-	pthread_mutex_lock(&output->pkt_callbacks_mutex);
-	for (size_t i = 0; i < output->pkt_callbacks.num; ++i) {
-		struct packet_callback *const callback = &output->pkt_callbacks.array[i];
-		// Packet interleave request timestamp
-		ept_local.pir = os_gettime_ns();
-		callback->packet_cb(output, &out, found_ept ? &ept_local : NULL, callback->param);
-	}
-	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
+	notify_packet_callbacks(output, &out, found_ept ? &ept_local : NULL);
 
 	output->info.encoded_packet(output->context.data, &out);
 	obs_encoder_packet_release(&out);
@@ -2312,12 +2327,13 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 static void default_encoded_callback(void *param, struct encoder_packet *packet,
 				     struct encoder_packet_time *packet_time)
 {
-	UNUSED_PARAMETER(packet_time);
 	struct obs_output *output = param;
 
 	if (data_active(output)) {
 		packet->track_idx = get_encoder_index(output, packet);
 
+		if (packet->type == OBS_ENCODER_VIDEO)
+			notify_packet_callbacks(output, packet, packet_time);
 		output->info.encoded_packet(output->context.data, packet);
 
 		if (packet->type == OBS_ENCODER_VIDEO)

@@ -122,6 +122,8 @@ struct video_data {
 	uint8_t *data[MAX_AV_PLANES];
 	uint32_t linesize[MAX_AV_PLANES];
 	uint64_t timestamp;
+	/* Original raster in the raw video cache. Repetition advances only timestamp. */
+	uint64_t raster_timestamp;
 };
 
 struct video_output_info {
@@ -312,6 +314,8 @@ EXPORT bool video_output_active(const video_t *video);
 
 EXPORT const struct video_output_info *video_output_get_info(const video_t *video);
 EXPORT bool video_output_lock_frame(video_t *video, struct video_frame *frame, int count, uint64_t timestamp);
+EXPORT bool video_output_lock_frame_with_raster(video_t *video, struct video_frame *frame, int count,
+						uint64_t timestamp, uint64_t raster_timestamp);
 EXPORT void video_output_unlock_frame(video_t *video);
 EXPORT uint64_t video_output_get_frame_time(const video_t *video);
 EXPORT void video_output_stop(video_t *video);

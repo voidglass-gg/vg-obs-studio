@@ -196,10 +196,13 @@ static inline void render_main_texture(struct obs_core_video_mix *video)
 
 	/* In some cases we can reuse a previous mix's texture and save re-rendering everything */
 	size_t reuse_idx;
-	if (can_reuse_mix_texture(video, &reuse_idx))
+	if (can_reuse_mix_texture(video, &reuse_idx)) {
 		draw_mix_texture(reuse_idx);
-	else
+		video->rendered_raster = obs->video.mixes.array[reuse_idx]->rendered_raster;
+	} else {
 		obs_view_render(video->view);
+		video->rendered_raster = obs_get_video_frame_time();
+	}
 
 	video->texture_rendered = true;
 
@@ -436,6 +439,16 @@ static inline void stage_output_texture(struct obs_core_video_mix *video, int cu
 		video->textures_copied[cur_texture] = true;
 	}
 
+	if (!video->gpu_conversion || video->texture_converted) {
+		video->staged_raster[cur_texture] = copy_surfaces[0] ? video->rendered_raster : 0;
+		/* Windows raw + GPU encoding can stage into the same physical surface
+		 * from both slots. Its pixels then belong to the most recent copy. */
+		for (int i = 0; i < NUM_TEXTURES; ++i) {
+			if (i != cur_texture && copy_surfaces[0] &&
+			    video->active_copy_surfaces[i][0] == copy_surfaces[0])
+				video->staged_raster[i] = video->staged_raster[cur_texture];
+		}
+	}
 	profile_end(stage_output_texture_name);
 }
 
@@ -494,6 +507,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 
 	tf.count = 1;
 	tf.timestamp = vframe_info->timestamp;
+	tf.raster_timestamp = video->rendered_raster;
 	tf.released = true;
 #ifdef _WIN32
 	tf.handle = gs_texture_get_shared_handle(tf.tex);
@@ -587,6 +601,7 @@ static inline bool download_frame(struct obs_core_video_mix *video, int prev_tex
 	if (!video->textures_copied[prev_texture])
 		return false;
 
+	frame->raster_timestamp = video->staged_raster[prev_texture];
 	for (int channel = 0; channel < NUM_CHANNELS; ++channel) {
 		gs_stagesurf_t *surface = video->active_copy_surfaces[prev_texture][channel];
 		if (surface) {
@@ -784,7 +799,8 @@ static inline void output_video_data(struct obs_core_video_mix *video, struct vi
 
 	info = video_output_get_info(video->video);
 
-	locked = video_output_lock_frame(video->video, &output_frame, count, input_frame->timestamp);
+	locked = video_output_lock_frame_with_raster(video->video, &output_frame, count, input_frame->timestamp,
+						     input_frame->raster_timestamp);
 	if (locked) {
 		if (video->gpu_conversion) {
 			set_gpu_converted_data(&output_frame, input_frame, info);

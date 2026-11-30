@@ -767,6 +767,7 @@ static inline void obs_encoder_start_internal(obs_encoder_t *encoder, encoded_ca
 		pause_reset(&encoder->pause);
 
 		encoder->cur_pts = 0;
+		memset(&encoder->pcm_clock, 0, sizeof(encoder->pcm_clock));
 		add_connection(encoder);
 	}
 }
@@ -1347,6 +1348,12 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 		 * you do not want to use relative timestamps here */
 		pkt->dts_usec = encoder->start_ts / 1000 + packet_dts_usec(pkt) - encoder->offset_usec;
 		pkt->sys_dts_usec = pkt->dts_usec;
+		if (encoder->info.type == OBS_ENCODER_AUDIO) {
+			pkt->audio_input_origin_ns = encoder->start_ts;
+			pkt->audio_encoder_pts = pkt->pts;
+			if (pkt->timebase_num == 1 && (uint32_t)pkt->timebase_den == encoder->samplerate)
+				pkt->audio_sample_timestamp = obs_pcm_lookup(&encoder->pcm_clock, pkt->pts, encoder->samplerate);
+		}
 
 		pthread_mutex_lock(&encoder->pause.mutex);
 		pkt->sys_dts_usec += encoder->pause.ts_offset / 1000;
@@ -1391,7 +1398,7 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 }
 
 static const char *do_encode_name = "do_encode";
-bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const uint64_t *frame_cts)
+static bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const struct video_data *video)
 {
 	profile_start(do_encode_name);
 	if (!encoder->profile_encoder_encode_name)
@@ -1425,7 +1432,7 @@ bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const u
 	 * the CTS (composition time), FER (frame encode request), FERC
 	 * (frame encode request complete) and current PTS. PTS is used to
 	 * associate the frame timing data with the encode packet. */
-	if (frame_cts) {
+	if (video) {
 		struct encoder_packet_time *ept = da_push_back_new(encoder->encoder_packet_times);
 		// Get the frame encode request complete timestamp
 		if (success) {
@@ -1435,7 +1442,8 @@ bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const u
 			ept->ferc = 0;
 		}
 		ept->pts = frame->pts;
-		ept->cts = *frame_cts;
+		ept->cts = video->timestamp;
+		ept->raster_timestamp = video->raster_timestamp;
 		ept->fer = fer_ts;
 	}
 	send_off_encoder_packet(encoder, success, received, &pkt);
@@ -1523,7 +1531,7 @@ static void receive_video(void *param, struct video_data *frame)
 	enc_frame.frames = 1;
 	enc_frame.pts = encoder->cur_pts;
 
-	if (do_encode(encoder, &enc_frame, &frame->timestamp))
+	if (do_encode(encoder, &enc_frame, frame))
 		encoder->cur_pts += encoder->timebase_num * encoder->frame_rate_divisor;
 
 wait_for_audio:
@@ -1577,7 +1585,7 @@ static void start_from_buffer(struct obs_encoder *encoder, uint64_t v_start_ts)
 }
 
 static const char *buffer_audio_name = "buffer_audio";
-static bool buffer_audio(struct obs_encoder *encoder, struct audio_data *data)
+static bool buffer_audio(struct obs_encoder *encoder, struct audio_data *data, const struct audio_data *raw)
 {
 	profile_start(buffer_audio_name);
 
@@ -1627,6 +1635,19 @@ static bool buffer_audio(struct obs_encoder *encoder, struct audio_data *data)
 	}
 
 fail:
+	if (success && offset_size < size && encoder->blocksize && raw->data[0] && raw->timestamp) {
+		/* The pause code can move the first retained sample inside the
+		 * original mixer block. Pairing to video can trim it further. */
+		size_t skip_bytes = (size_t)(data->data[0] - raw->data[0]) + offset_size;
+		size_t queued = encoder->audio_input_buffer[0].size / encoder->blocksize;
+		size_t skip = skip_bytes / encoder->blocksize;
+		uint32_t kept = (uint32_t)((size - offset_size) / encoder->blocksize);
+		if (!(skip_bytes % encoder->blocksize) && skip < raw->frames && kept <= raw->frames - skip &&
+		    encoder->cur_pts >= 0 && queued <= (uint64_t)(INT64_MAX - encoder->cur_pts)) {
+			uint64_t timestamp = obs_pcm_sample_time(raw->timestamp, (uint32_t)skip, encoder->samplerate);
+			obs_pcm_observe(&encoder->pcm_clock, encoder->cur_pts + (int64_t)queued, kept, timestamp);
+		}
+	}
 	push_back_audio(encoder, data, size, offset_size);
 	obs_encoder_release(paired_encoder);
 
@@ -1740,7 +1761,7 @@ static void receive_audio(void *param, size_t mix_idx, struct audio_data *in)
 	if (audio_pause_check(&encoder->pause, &audio, encoder->samplerate))
 		goto end;
 
-	if (!buffer_audio(encoder, &audio))
+	if (!buffer_audio(encoder, &audio, in))
 		goto end;
 
 	while (encoder->audio_input_buffer[0].size >= encoder->framesize_bytes) {
