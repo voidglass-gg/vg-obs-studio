@@ -716,6 +716,13 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 
 	*out_ts = ts.start;
 
+	if (obs_voidglass_timing_trace_enabled())
+		blog(LOG_INFO,
+		     "vgtime audio.window pcm_ns=%" PRIu64 " end_ns=%" PRIu64 " callback_ns=%" PRIu64
+		     " buffering_blocks=%zu wait_blocks=%zu mix_mask=%" PRIu32 " rate=%zu qpc_ns=%" PRIu64,
+		     ts.start, ts.end, start_ts_in, (size_t)audio->total_buffering_ticks,
+		     (size_t)audio->buffering_wait_ticks, mixers, sample_rate, os_gettime_ns());
+
 	if (audio->buffering_wait_ticks) {
 		audio->buffering_wait_ticks--;
 		return false;

@@ -1777,7 +1777,7 @@ static inline void send_interleaved(struct obs_output *output)
 		     "vgtime output.packet track=%zu video=%p pts=%" PRId64 " dts=%" PRId64
 		     " den=%d slot_ns=%" PRIu64 " raster_slot_ns=%" PRIu64 " encoder_pts=%" PRId64
 		     " fer_ns=%" PRIu64 " ferc_ns=%" PRIu64 " pir_ns=%" PRIu64 " pcm_ns=%" PRIu64 " output=%s",
-		     out.track_idx, out.type == OBS_ENCODER_VIDEO ? (void *)obs_encoder_video(out.encoder) : NULL,
+		     out.track_idx, out.type == OBS_ENCODER_VIDEO ? (void *)obs_encoder_parent_video(out.encoder) : NULL,
 		     out.pts, out.dts, out.timebase_den, timing ? timing->cts : 0, timing ? timing->raster_timestamp : 0,
 		     timing ? timing->pts : 0, timing ? timing->fer : 0, timing ? timing->ferc : 0,
 		     timing ? timing->pir : 0, out.audio_sample_timestamp, output->context.name);
