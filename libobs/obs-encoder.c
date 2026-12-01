@@ -1460,7 +1460,9 @@ static inline bool video_pause_check_internal(struct pause_data *pause, uint64_t
 		return false;
 	}
 
-	if (ts == pause->ts_end) {
+	/* A divided or delayed video input can skip the exact resume timestamp.
+	 * The pause covers [ts_start, ts_end), also when its last tick was dropped. */
+	if (pause->ts_end && ts >= pause->ts_end) {
 		pause->ts_start = 0;
 		pause->ts_end = 0;
 
