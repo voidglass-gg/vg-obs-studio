@@ -17,6 +17,10 @@
 
 #include <inttypes.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include "graphics/matrix4.h"
 #include "callback/calldata.h"
 
@@ -24,6 +28,28 @@
 #include "obs-internal.h"
 
 struct obs_core *obs = NULL;
+
+#ifdef _WIN32
+static pthread_once_t timing_trace_once = PTHREAD_ONCE_INIT;
+static bool timing_trace_enabled;
+
+static void init_timing_trace(void)
+{
+	char option[2];
+	timing_trace_enabled = GetEnvironmentVariableA("VG_TEMPORAL_TRACE", option, sizeof(option)) == 1 &&
+			       option[0] == '1';
+}
+#endif
+
+bool obs_voidglass_timing_trace_enabled(void)
+{
+#ifdef _WIN32
+	pthread_once(&timing_trace_once, init_timing_trace);
+	return timing_trace_enabled;
+#else
+	return false;
+#endif
+}
 
 static THREAD_LOCAL bool is_ui_thread = false;
 

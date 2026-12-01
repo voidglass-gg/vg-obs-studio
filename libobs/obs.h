@@ -906,6 +906,8 @@ EXPORT void obs_add_raw_audio_callback(size_t mix_idx, const struct audio_conver
 EXPORT void obs_remove_raw_audio_callback(size_t mix_idx, audio_output_callback_t callback, void *param);
 
 EXPORT uint64_t obs_get_video_frame_time(void);
+/* Opt-in diagnostics for owned capture qualification. Read once per process. */
+EXPORT bool obs_voidglass_timing_trace_enabled(void);
 
 EXPORT double obs_get_active_fps(void);
 EXPORT uint64_t obs_get_average_frame_time_ns(void);

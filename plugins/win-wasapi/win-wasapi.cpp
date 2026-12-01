@@ -823,6 +823,10 @@ ComPtr<IAudioCaptureClient> WASAPISource::InitCapture(IAudioClient *client, HAND
 
 void WASAPISource::Initialize()
 {
+	const bool trace = obs_voidglass_timing_trace_enabled();
+	if (trace)
+		blog(LOG_INFO, "vgtime wasapi.detect.begin source=%p qpc_ns=%" PRIu64 " name=%s",
+		     (void *)source, os_gettime_ns(), obs_source_get_name(source));
 	ComPtr<IMMDevice> device;
 	HWND window = nullptr;
 	if (sourceType == SourceType::ProcessOutput) {
@@ -845,12 +849,21 @@ void WASAPISource::Initialize()
 	}
 
 	ResetEvent(receiveSignal);
+	if (trace)
+		blog(LOG_INFO, "vgtime wasapi.init.begin source=%p pid=%lu qpc_ns=%" PRIu64,
+		     (void *)source, (unsigned long)process_id, os_gettime_ns());
 
 	ComPtr<IAudioClient> temp_client = InitClient(device, sourceType, process_id, activate_audio_interface_async,
 						      speakers, format, sampleRate);
 	if (sourceType == SourceType::DeviceOutput)
 		ClearBuffer(device);
+	if (trace)
+		blog(LOG_INFO, "vgtime wasapi.init.end source=%p pid=%lu rate=%u qpc_ns=%" PRIu64,
+		     (void *)source, (unsigned long)process_id, sampleRate, os_gettime_ns());
 	ComPtr<IAudioCaptureClient> temp_capture = InitCapture(temp_client, receiveSignal);
+	if (trace)
+		blog(LOG_INFO, "vgtime wasapi.started source=%p pid=%lu qpc_ns=%" PRIu64,
+		     (void *)source, (unsigned long)process_id, os_gettime_ns());
 
 	client = std::move(temp_client);
 	capture = std::move(temp_capture);
@@ -966,6 +979,7 @@ DWORD WINAPI WASAPISource::ReconnectThread(LPVOID param)
 
 bool WASAPISource::ProcessCaptureData()
 {
+	const bool trace = obs_voidglass_timing_trace_enabled();
 	HRESULT res;
 	LPBYTE buffer;
 	UINT32 frames;
@@ -994,6 +1008,8 @@ bool WASAPISource::ProcessCaptureData()
 			break;
 
 		res = capture->GetBuffer(&buffer, &frames, &flags, &pos, &ts);
+		if (res == AUDCLNT_S_BUFFER_EMPTY)
+			break;
 		if (FAILED(res)) {
 			if (res != AUDCLNT_E_DEVICE_INVALIDATED)
 				blog(LOG_WARNING,
@@ -1004,6 +1020,7 @@ bool WASAPISource::ProcessCaptureData()
 			return false;
 		}
 
+		const uint64_t received = trace ? os_gettime_ns() : 0;
 		if (!sawBadTimestamp && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) {
 			blog(LOG_WARNING, "[WASAPISource::ProcessCaptureData]"
 					  " Timestamp error!");
@@ -1035,6 +1052,13 @@ bool WASAPISource::ProcessCaptureData()
 			if (!useDeviceTiming)
 				data.timestamp -= util_mul_div64(frames, UINT64_C(1000000000), sampleRate);
 		}
+
+		if (trace)
+			blog(LOG_INFO,
+			     "vgtime wasapi.block source=%p pid=%lu pos=%" PRIu64 " qpc_100ns=%" PRIu64
+			     " received_ns=%" PRIu64 " pcm_ns=%" PRIu64 " frames=%u flags=%lu",
+			     (void *)source, (unsigned long)process_id, pos, ts, received, data.timestamp, frames,
+			     (unsigned long)flags);
 
 		if (reroute_target) {
 			obs_source_t *target = obs_weak_source_get_source(reroute_target);

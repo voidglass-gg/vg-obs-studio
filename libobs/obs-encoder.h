@@ -65,9 +65,7 @@ struct encoder_packet_time {
 	/* PTS used to associate uncompressed frames with encoded packets. */
 	int64_t pts;
 
-	/* Composition timestamp is when the frame was rendered,
-	 * captured via os_gettime_ns().
-	 */
+	/* Scheduled presentation slot in the os_gettime_ns() clock domain. */
 	uint64_t cts;
 
 	/* FERC (Frame Encode Request) is when the frame was
@@ -93,7 +91,8 @@ struct encoder_packet_time {
 	 * and packet interleaving.
 	 */
 	uint64_t pir;
-	/* Composition of the raster actually encoded, zero when unavailable. */
+	/* Schedule slot identifying the raster actually encoded, zero if unavailable.
+	 * This can precede its measured composition or capture time. */
 	uint64_t raster_timestamp;
 };
 

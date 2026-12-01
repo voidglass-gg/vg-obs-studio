@@ -4050,6 +4050,14 @@ void obs_source_output_audio(obs_source_t *source, const struct obs_source_audio
 	pthread_mutex_lock(&source->filter_mutex);
 	output = filter_async_audio(source, &source->audio_data);
 
+	if (obs_voidglass_timing_trace_enabled())
+		blog(LOG_INFO,
+		     "vgtime audio.filter source=%p input_ns=%" PRIu64 " input_frames=%" PRIu32
+		     " resample_offset_ns=%" PRIu64 " filtered_ns=%" PRIu64 " filtered_frames=%" PRIu32
+		     " accepted=%d qpc_ns=%" PRIu64,
+		     (void *)source, audio.timestamp, audio.frames, source->resample_offset,
+		     output ? output->timestamp : 0, output ? output->frames : 0, output != NULL, os_gettime_ns());
+
 	if (output) {
 		struct audio_data data;
 

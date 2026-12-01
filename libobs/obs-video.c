@@ -196,13 +196,25 @@ static inline void render_main_texture(struct obs_core_video_mix *video)
 
 	/* In some cases we can reuse a previous mix's texture and save re-rendering everything */
 	size_t reuse_idx;
-	if (can_reuse_mix_texture(video, &reuse_idx)) {
+	const bool trace = obs_voidglass_timing_trace_enabled();
+	const uint64_t slot = trace ? obs_get_video_frame_time() : 0;
+	const uint64_t begin = trace ? os_gettime_ns() : 0;
+	const bool reused = can_reuse_mix_texture(video, &reuse_idx);
+	if (trace)
+		blog(LOG_INFO, "vgtime compose.begin mix=%p video=%p slot_ns=%" PRIu64 " qpc_ns=%" PRIu64,
+		     (void *)video, (void *)video->video, slot, begin);
+	if (reused) {
 		draw_mix_texture(reuse_idx);
 		video->rendered_raster = obs->video.mixes.array[reuse_idx]->rendered_raster;
 	} else {
 		obs_view_render(video->view);
 		video->rendered_raster = obs_get_video_frame_time();
 	}
+	if (trace)
+		blog(LOG_INFO,
+		     "vgtime compose.end mix=%p slot_ns=%" PRIu64 " raster_slot_ns=%" PRIu64 " reuse_mix=%p qpc_ns=%" PRIu64,
+		     (void *)video, slot, video->rendered_raster,
+		     reused ? (void *)obs->video.mixes.array[reuse_idx] : NULL, os_gettime_ns());
 
 	video->texture_rendered = true;
 

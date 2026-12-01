@@ -2,6 +2,8 @@
 #include "owned-close-queue.hpp"
 #include "border-access.hpp"
 
+#include <util/platform.h>
+#include <cinttypes>
 #include <memory>
 
 /* Only window capture opts in. Read once per capture to allow a process-wide rollback. */
@@ -193,6 +195,7 @@ struct winrt_capture {
 	bool rebuild_on_owner = false;
 	bool polling = false;
 	uint64_t generation = 0;
+	uint64_t trace_frame = 0;
 	DXGI_FORMAT pool_format = DXGI_FORMAT_UNKNOWN;
 	DWORD window_pid = 0;
 	DWORD window_tid = 0;
@@ -416,6 +419,16 @@ void winrt_capture::poll_frame() noexcept
 		} frame{frame_pool.TryGetNextFrame()};
 		if (!frame.value)
 			return;
+		const bool trace = obs_voidglass_timing_trace_enabled();
+		const uint64_t received = trace ? os_gettime_ns() : 0;
+		int64_t system_100ns = 0;
+		if (trace) {
+			try {
+				system_100ns = frame.value.SystemRelativeTime().count();
+			} catch (...) {
+				// Timing metadata is optional and cannot invalidate a usable texture.
+			}
+		}
 		const auto size = frame.value.ContentSize();
 		if (size.Width <= 0 || size.Height <= 0)
 			return;
@@ -446,6 +459,7 @@ void winrt_capture::poll_frame() noexcept
 			return;
 		if (!width || !height)
 			return;
+		bool copied;
 		if (needs_texture(box.right - box.left, box.bottom - box.top, desc.Format)) {
 			/* Keep the first usable frame, but return its borrowed surface before
 			 * calling the OBS allocator. This temporary exists only on transitions. */
@@ -463,10 +477,16 @@ void winrt_capture::poll_frame() noexcept
 			surface = nullptr;
 			close_capture_resource(frame.value);
 			box = {0, 0, 0, owned_desc.Width, owned_desc.Height, 1};
-			copy_texture(owned.get(), box, desc.Format);
+			copied = copy_texture(owned.get(), box, desc.Format);
 		} else {
-			copy_texture(surface.get(), box, desc.Format);
+			copied = copy_texture(surface.get(), box, desc.Format);
 		}
+		if (trace && copied)
+			blog(LOG_INFO,
+			     "vgtime wgc.texture capture=%p window=%p pid=%lu generation=%" PRIu64 " frame=%" PRIu64
+			     " system_100ns=%" PRId64 " received_ns=%" PRIu64 " copy_submitted_ns=%" PRIu64,
+			     (void *)this, (void *)window, (unsigned long)pid, generation, ++trace_frame, system_100ns,
+			     received, os_gettime_ns());
 	} catch (...) {
 		blog(LOG_WARNING, "WGC window frame failed (0x%08X)", winrt::to_hresult().value);
 		close_window_capture();
@@ -892,6 +912,11 @@ extern "C" EXPORT void winrt_capture_render(struct winrt_capture *capture)
 	capture_graphics_scope graphics(capture->free_threaded);
 	capture->poll_frame();
 	if (capture->texture_written) {
+		if (capture->free_threaded && obs_voidglass_timing_trace_enabled())
+			blog(LOG_INFO, "vgtime wgc.select capture=%p generation=%" PRIu64 " frame=%" PRIu64
+			     " slot_ns=%" PRIu64 " qpc_ns=%" PRIu64,
+			     (void *)capture, capture->generation, capture->trace_frame,
+			     obs_get_video_frame_time(), os_gettime_ns());
 		const char *tech_name = "Draw";
 		float multiplier = 1.f;
 		const gs_color_space current_space = gs_get_color_space();
