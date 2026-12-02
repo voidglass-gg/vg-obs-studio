@@ -27,6 +27,7 @@ struct Row {
 	const char *stage;
 	uint64_t ordinal, origin, observed;
 	int64_t sample, pts, dts;
+	std::vector<uint8_t> payload;
 };
 
 struct Route {
@@ -44,21 +45,23 @@ static bool silence(void *param, uint64_t start, uint64_t, uint64_t *timestamp, 
 	return true;
 }
 
-static void record(void *param, const encoder_packet &p, const char *stage)
+static void record(void *param, const encoder_packet &p, bool accepted)
 {
 	auto &route = *static_cast<Route *>(param);
-	route.rows.push_back({stage, p.proof_ordinal, p.audio_input_origin_ns, p.audio_sample_timestamp,
+	route.rows.push_back({accepted ? "sent" : "offered", p.proof_ordinal, p.audio_input_origin_ns, p.audio_sample_timestamp,
 			      p.audio_encoder_pts, p.pts, p.dts});
+	if (accepted)
+		route.rows.back().payload.assign(p.data, p.data + p.size);
 }
 
 static void offer(obs_output_t *, encoder_packet *p, encoder_packet_time *, void *param)
 {
-	record(param, *p, "offered");
+	record(param, *p, false);
 }
 
 static void sent(void *param, const encoder_packet *p)
 {
-	record(param, *p, "sent");
+	record(param, *p, true);
 }
 
 static void stopped(void *param, calldata_t *event)
@@ -156,12 +159,18 @@ int main(int argc, char **argv)
 		for (size_t i = 0; i < raw.size(); ++i)
 			input << i << ',' << raw[i] << '\n';
 		std::ofstream packets(directory / "routes.csv");
-		packets << "file,output,generation,stage,ordinal,sample_zero,observed,sample,pts,dts\n";
+		packets << "file,output,generation,stage,ordinal,sample_zero,observed,sample,pts,dts,payload_offset,payload_size\n";
 		for (const Route *r : {&first, &mirror, &next}) {
-			for (const auto &row : r->rows)
+			std::ofstream bytes(directory / (std::string(r->name) + ".post-pipe.bin"), std::ios::binary);
+			for (const auto &row : r->rows) {
 				packets << r->name << ',' << r->output_id << ',' << r->generation << ',' << row.stage << ','
 					<< row.ordinal << ',' << row.origin << ',' << row.observed << ',' << row.sample << ','
-					<< row.pts << ',' << row.dts << '\n';
+					<< row.pts << ',' << row.dts << ',' << bytes.tellp() << ',' << row.payload.size() << '\n';
+				if (!row.payload.empty())
+					bytes.write(reinterpret_cast<const char *>(row.payload.data()), row.payload.size());
+			}
+			bytes.close();
+			check(bytes.good(), "write accepted AAC payload");
 		}
 		std::ofstream terminal(directory / "terminal.txt");
 		terminal << "session=" << session << "\nepoch=" << epoch << "\npriming=" << priming
