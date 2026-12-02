@@ -1,0 +1,76 @@
+--- a/libavformat/matroskaenc.c
++++ b/libavformat/matroskaenc.c
+@@ -210,6 +210,13 @@
+                                 const AVPacket *, int *size);
+ } mkv_track;
+ 
++/* The observer sees the same AVPacket that wrote the block. The locator
++ * starts at the outer SimpleBlock or BlockGroup, relative to Cluster data. */
++typedef void (*VGMatroskaBlockObserver)(void *opaque, const AVPacket *pkt,
++                                       unsigned track, uint64_t track_uid,
++                                       uint64_t cluster, int64_t block_offset,
++                                       int64_t timestamp);
++
+ typedef struct MatroskaMuxContext {
+     const AVClass      *class;
+     AVFormatContext    *ctx;
+@@ -230,6 +237,10 @@
+     int64_t             cues_pos;
+ 
+     BlockContext        cur_block;
++
++    VGMatroskaBlockObserver vg_block_observer;
++    void                   *vg_observer_opaque;
++    uint64_t                vg_cluster;
+ 
+     /* Used as temporary buffer to use the minimal amount of bytes
+      * to write the length field of EBML Masters.
+@@ -2912,6 +2923,8 @@
+     if (ret < 0)
+         return ret;
+ 
++    if (mkv->vg_block_observer)
++        mkv->vg_cluster++;
+     avio_write_marker(s->pb, AV_NOPTS_VALUE, AVIO_DATA_MARKER_FLUSH_POINT);
+     return 0;
+ }
+@@ -3060,6 +3073,10 @@
+     mkv->duration   = FFMAX(mkv->duration,   ts + duration);
+     track->duration = FFMAX(track->duration, ts + duration);
+ 
++    if (mkv->vg_block_observer)
++        mkv->vg_block_observer(mkv->vg_observer_opaque, pkt, track->track_num,
++                              track->uid, mkv->vg_cluster,
++                              relative_packet_pos, ts);
+     return 0;
+ }
+ 
+@@ -3561,6 +3578,28 @@
+     .version    = LIBAVUTIL_VERSION_INT,
+ };
+ 
++#if CONFIG_MATROSKA_MUXER || CONFIG_MATROSKA_AUDIO_MUXER
++/* Private VoidGlass API. Register before avformat_write_header(). No lacing
++ * is performed by this writer. Cluster ordinal/relative offset survive a
++ * successful relocation of Cues at trailer time. */
++int av_voidglass_set_matroska_block_observer_v1(AVFormatContext *s,
++                                               VGMatroskaBlockObserver observer,
++                                               void *opaque);
++int av_voidglass_set_matroska_block_observer_v1(AVFormatContext *s,
++                                               VGMatroskaBlockObserver observer,
++                                               void *opaque)
++{
++    MatroskaMuxContext *mkv;
++    if (!s || !s->oformat || s->oformat->priv_class != &matroska_webm_class ||
++        strcmp(s->oformat->name, "matroska") || !s->priv_data || !observer)
++        return AVERROR(EINVAL);
++    mkv = s->priv_data;
++    mkv->vg_block_observer = observer;
++    mkv->vg_observer_opaque = opaque;
++    return 0;
++}
++#endif
++
+ #if CONFIG_MATROSKA_MUXER
+ static int mkv_query_codec(enum AVCodecID codec_id, int std_compliance)
+ {

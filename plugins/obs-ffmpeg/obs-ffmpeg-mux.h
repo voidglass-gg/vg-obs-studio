@@ -76,7 +76,10 @@ struct ffmpeg_muxer {
 	bool helper_closed_file;
 	pthread_mutex_t observer_mutex;
 	bool exclusive_started;
-	bool proof_enabled;
+	bool mux_identity_enabled;
+	bool association_receipt;
+	bool proof_diagnostics;
+	uint64_t association_packets;
 	uint8_t proof_session[16];
 	uint8_t proof_epoch[16];
 	uint32_t proof_output;

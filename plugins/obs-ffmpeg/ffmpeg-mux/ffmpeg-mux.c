@@ -25,7 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "ffmpeg-mux.h"
-#include "mux-proof.h"
+#include "mux-receipt.h"
 
 #include <util/threading.h>
 #include <util/platform.h>
@@ -100,6 +100,8 @@ struct main_params {
 	char *muxer_settings;
 	const char *file_open_event;
 	bool proof;
+	bool association;
+	bool proof_diagnostics;
 	int codec_tag;
 };
 
@@ -154,6 +156,7 @@ struct ffmpeg_mux {
 	bool initialized;
 	struct vg_mux_proof first_proof;
 	uint64_t proof_received;
+	struct vg_mux_receipt receipt;
 	struct io_buffer io;
 };
 
@@ -207,9 +210,9 @@ static void free_avformat(struct ffmpeg_mux *ffm)
 	ffm->num_audio_streams = 0;
 }
 
-static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm)
+static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 {
-	const bool strict = ffm->params.proof || ffm->params.file_open_event != NULL;
+	const bool strict = ffm->params.proof || ffm->params.association || ffm->params.file_open_event != NULL;
 	bool success = true;
 	if (ffm->initialized) {
 		const int ret = av_write_trailer(ffm->output);
@@ -270,6 +273,8 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm)
 
 	av_packet_free(&ffm->packet);
 
+	if (ffm->params.association)
+		success = vg_mux_receipt_finish(&ffm->receipt, input_complete && success);
 	memset(ffm, 0, sizeof(*ffm));
 	return success;
 }
@@ -435,8 +440,15 @@ static bool init_params(int *argc, char ***argv, struct main_params *params, str
 	av_log_set_callback(ffmpeg_log_callback);
 
 	get_opt_str(argc, argv, &params->muxer_settings, "muxer settings");
-	if (*argc > 0 && strcmp(**argv, "--vg-proof") == 0) {
-		params->proof = true;
+	if (*argc > 0 && (!strcmp(**argv, "--vg-proof") || !strcmp(**argv, "--vg-association"))) {
+		params->proof = !strcmp(**argv, "--vg-proof");
+		params->association = !params->proof;
+		(*argc)--;
+		(*argv)++;
+	}
+	params->proof_diagnostics = params->proof;
+	if (params->association && *argc > 0 && !strcmp(**argv, "--vg-proof-diagnostics")) {
+		params->proof_diagnostics = true;
 		(*argc)--;
 		(*argv)++;
 	}
@@ -703,7 +715,7 @@ static void *ffmpeg_mux_io_thread(void *data)
 	// Chunk collects the writes into a larger batch
 	size_t chunk_used = 0;
 
-	const bool strict = ffm->params.proof || ffm->params.file_open_event != NULL;
+	const bool strict = ffm->params.proof || ffm->params.association || ffm->params.file_open_event != NULL;
 	unsigned char *chunk = malloc(CHUNK_SIZE);
 	if (!chunk) {
 		fprintf(stderr, "voidglass mux error: allocate output buffer\n");
@@ -1072,10 +1084,11 @@ static int ffmpeg_mux_init_context(struct ffmpeg_mux *ffm)
 		fprintf(stderr, "Couldn't find an appropriate muxer for '%s'\n", ffm->params.printable_file.array);
 		return FFM_ERROR;
 	}
-	if (ffm->params.proof && (is_network || strcmp(output_format->name, "matroska") != 0 ||
+	if ((ffm->params.proof || ffm->params.association) &&
+	    (is_network || strcmp(output_format->name, "matroska") != 0 ||
 	    (ffm->params.has_video && strcmp(ffm->params.vcodec, "h264") != 0) ||
 	    (ffm->params.tracks && strcmp(ffm->params.acodec, "aac") != 0))) {
-		fprintf(stderr, "voidglass mux error: VGQ1 requires local H264/AAC Matroska\n");
+		fprintf(stderr, "voidglass mux error: association requires local H264/AAC Matroska\n");
 		return FFM_ERROR;
 	}
 
@@ -1092,6 +1105,10 @@ static int ffmpeg_mux_init_context(struct ffmpeg_mux *ffm)
 	}
 
 	if (!init_streams(ffm))
+		return FFM_ERROR;
+
+	if (ffm->params.association && (!ffm->params.file_open_event ||
+	    !vg_mux_receipt_open(&ffm->receipt, ffm->output, ffm->params.file)))
 		return FFM_ERROR;
 
 	return open_output_file(ffm);
@@ -1122,7 +1139,7 @@ static int ffmpeg_mux_init(struct ffmpeg_mux *ffm, int argc, char *argv[])
 {
 	int ret = ffmpeg_mux_init_internal(ffm, argc, argv);
 	if (ret != FFM_SUCCESS) {
-		ffmpeg_mux_free(ffm);
+		ffmpeg_mux_free(ffm, false);
 		return ret;
 	}
 
@@ -1205,21 +1222,30 @@ static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struc
 			fprintf(stderr, "voidglass mux error: inconsistent mux proof\n");
 			return false;
 		}
-		if (av_packet_get_side_data(ffm->packet, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL, NULL))
-			return false;
-		uint8_t *side = av_packet_new_side_data(ffm->packet, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL,
-							 8 + sizeof(proof->bytes));
-		if (!side)
-			return false;
-		AV_WB64(side, 1);
-		memcpy(side + 8, p, sizeof(proof->bytes));
+		if (ffm->params.association) {
+			if (!vg_mux_receipt_attach(&ffm->receipt, ffm->packet, proof)) {
+				fputs("voidglass mux error: cannot attach native unit identity\n", stderr);
+				return false;
+			}
+		} else {
+			if (av_packet_get_side_data(ffm->packet, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL, NULL))
+				return false;
+			uint8_t *side = av_packet_new_side_data(ffm->packet, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL,
+								  8 + sizeof(proof->bytes));
+			if (!side)
+				return false;
+			AV_WB64(side, 1);
+			memcpy(side + 8, p, sizeof(proof->bytes));
+		}
 		if (ffm->proof_received++ == 0)
 			ffm->first_proof = *proof;
-		char hex[VG_PROOF_SIZE * 2 + 1];
-		obs_mux_proof_hex(proof->bytes, sizeof(proof->bytes), hex);
-		AVRational tb = get_stream(ffm, idx)->time_base;
-		fprintf(stderr, "[VGQ1.receive] token=%s pts=%" PRId64 " dts=%" PRId64 " base=%d/%d\n",
-			hex, ffm->packet->pts, ffm->packet->dts, tb.num, tb.den);
+		if (ffm->params.proof_diagnostics) {
+			char hex[VG_PROOF_SIZE * 2 + 1];
+			obs_mux_proof_hex(proof->bytes, sizeof(proof->bytes), hex);
+			AVRational tb = get_stream(ffm, idx)->time_base;
+			fprintf(stderr, "[VGQ1.receive] token=%s pts=%" PRId64 " dts=%" PRId64 " base=%d/%d\n",
+				hex, ffm->packet->pts, ffm->packet->dts, tb.num, tb.den);
+		}
 	}
 
 	int ret = av_interleaved_write_frame(ffm->output, ffm->packet);
@@ -1251,7 +1277,7 @@ static inline bool read_change_file(struct ffmpeg_mux *ffm, uint32_t size, struc
 	char *argv1_backup = argv[1];
 	argv[1] = (char *)filename->buf;
 
-	ffmpeg_mux_free(ffm);
+	ffmpeg_mux_free(ffm, true);
 
 	ret = ffmpeg_mux_init(ffm, argc, argv);
 	if (ret != FFM_SUCCESS) {
@@ -1306,8 +1332,10 @@ int main(int argc, char *argv[])
 	}
 
 	const bool exclusive = ffm.params.file_open_event != NULL;
-	const bool prove = ffm.params.proof;
-	const bool strict = exclusive || prove;
+	const bool association = ffm.params.association;
+	const bool expect_identity = ffm.params.proof || association;
+	const bool strict = exclusive || expect_identity;
+	bool association_end = false;
 	while (!fail) {
 		size_t size = safe_read(&info, sizeof(info));
 		if (size != sizeof(info)) {
@@ -1315,7 +1343,26 @@ int main(int argc, char *argv[])
 				fprintf(stderr, "voidglass mux error: read media packet header\n");
 				fail = true;
 			}
+			if (association && !association_end && !fail) {
+				fputs("voidglass mux error: association input ended without a stop record\n", stderr);
+				fail = true;
+			}
 			break;
+		}
+		if (association_end) {
+			fputs("voidglass mux error: data after association stop record\n", stderr);
+			fail = true;
+			break;
+		}
+		if (info.type == FFM_PACKET_ASSOCIATION_END) {
+			/* The stop record's PTS field counts complete media records on the pipe. */
+			association_end = association && !info.size && !info.index && !info.keyframe && !info.dts &&
+					  info.pts >= 0 && (uint64_t)info.pts == ffm.proof_received;
+			if (!association_end) {
+				fputs("voidglass mux error: invalid association stop record\n", stderr);
+				fail = true;
+			}
+			continue;
 		}
 		if (info.type == FFM_PACKET_CHANGE_FILE) {
 			if (strict) {
@@ -1329,7 +1376,7 @@ int main(int argc, char *argv[])
 
 		const bool tagged = info.type == FFM_PACKET_VIDEO_PROOF || info.type == FFM_PACKET_AUDIO_PROOF;
 		struct vg_mux_proof proof;
-		if (prove != tagged || (tagged && (info.size == 0 || info.size > INT_MAX ||
+		if (expect_identity != tagged || (tagged && (info.size == 0 || info.size > INT_MAX ||
 		    safe_read(proof.bytes, sizeof(proof.bytes)) != sizeof(proof.bytes)))) {
 			fprintf(stderr, "voidglass mux error: missing, truncated or unexpected proof\n");
 			fail = true;
@@ -1346,8 +1393,9 @@ int main(int argc, char *argv[])
 		}
 	}
 	const uint64_t received = ffm.proof_received;
-	const bool finalized = ffmpeg_mux_free(&ffm);
-	if (prove)
+	const bool diagnostics = ffm.params.proof_diagnostics;
+	const bool finalized = ffmpeg_mux_free(&ffm, !fail);
+	if (diagnostics)
 		fprintf(stderr, "[VGQ1.close] received=%" PRIu64 " finalized=%d\n", received, !fail && finalized);
 	if (exclusive && !fail && finalized)
 		fprintf(stderr, "exclusive file closed\n");

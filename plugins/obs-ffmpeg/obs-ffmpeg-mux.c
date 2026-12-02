@@ -274,11 +274,14 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 		if (stream->is_network || (!stream->audio_only && !obs_data_get_bool(settings, "voidglass_exclusive")) ||
 		    id <= 0 || id > UINT32_MAX || gen <= 0 || gen > UINT32_MAX ||
 		    !proof_uuid(session, stream->proof_session) || !proof_uuid(epoch, stream->proof_epoch)) {
-			obs_output_set_last_error(output, "experimental proof requires local exclusive output, UUID session/epoch and positive 32-bit output/generation IDs");
+			obs_output_set_last_error(output, "mux identity requires local exclusive output, UUID session/epoch and positive 32-bit output/generation IDs");
 			bfree(stream);
 			return NULL;
 		}
-		stream->proof_enabled = true;
+		stream->mux_identity_enabled = true;
+		stream->association_receipt = obs_data_get_bool(settings, "voidglass_mux_association");
+		stream->proof_diagnostics = !stream->association_receipt ||
+					    obs_data_get_bool(settings, "voidglass_proof_diagnostics");
 		stream->proof_output = (uint32_t)id;
 		stream->proof_generation = (uint32_t)gen;
 	}
@@ -525,8 +528,13 @@ static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **
 	add_stream_key(*args, stream);
 	add_muxer_params(*args, stream);
 #ifdef _WIN32
-	if (stream->proof_enabled)
+	if (stream->association_receipt) {
+		os_process_args_add_arg(*args, "--vg-association");
+		if (stream->proof_diagnostics)
+			os_process_args_add_arg(*args, "--vg-proof-diagnostics");
+	} else if (stream->mux_identity_enabled) {
 		os_process_args_add_arg(*args, "--vg-proof");
+	}
 	if (stream->file_opened_event)
 		os_process_args_add_arg(*args, stream->file_opened_event_name);
 #endif
@@ -644,21 +652,27 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 	update_encoder_settings(stream, path);
 
 #ifdef _WIN32
-	if (stream->proof_enabled) {
+	if (stream->mux_identity_enabled) {
 		const char *ext = strrchr(path, '.');
 		if (!ext || (astrcmpi(ext, ".mkv") && astrcmpi(ext, ".mka"))) {
-			obs_output_set_last_error(stream->output, "VGQ1 requires a Matroska destination");
+			obs_output_set_last_error(stream->output, "mux identity requires a Matroska destination");
+			return false;
+		}
+		if (obs_data_get_bool(settings, "split_file")) {
+			obs_output_set_last_error(stream->output, "mux identity requires a separate helper for each generation");
 			return false;
 		}
 		obs_encoder_t *encoder = obs_output_get_video_encoder(stream->output);
-		bool bound = !encoder || obs_encoder_bind_mux_proof(encoder, stream->proof_session, stream->proof_epoch);
+		bool bound = !encoder || obs_encoder_bind_mux_identity(encoder, stream->proof_session, stream->proof_epoch,
+								      stream->proof_diagnostics);
 		for (size_t i = 0; bound && i < MAX_AUDIO_MIXES; ++i) {
 			encoder = obs_output_get_audio_encoder(stream->output, i);
 			if (encoder)
-				bound = obs_encoder_bind_mux_proof(encoder, stream->proof_session, stream->proof_epoch);
+				bound = obs_encoder_bind_mux_identity(encoder, stream->proof_session, stream->proof_epoch,
+								      stream->proof_diagnostics);
 		}
 		if (!bound) {
-			obs_output_set_last_error(stream->output, "VGQ1 encoder has a conflicting session or clock epoch");
+			obs_output_set_last_error(stream->output, "mux identity conflicts with the encoder session or clock epoch");
 			return false;
 		}
 	}
@@ -744,6 +758,9 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 	os_atomic_set_bool(&stream->capturing, true);
 	os_atomic_set_bool(&stream->stopping, false);
 	stream->total_bytes = 0;
+#ifdef _WIN32
+	stream->association_packets = 0;
+#endif
 	obs_output_begin_data_capture(stream->output, 0);
 
 	info("Writing file '%s'...", stream->path.array);
@@ -814,6 +831,14 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 	if (active(stream)) {
 #ifdef _WIN32
 		if (stream->file_opened_event) {
+			if (stream->association_receipt && !code && stream->sent_headers) {
+				const struct ffm_packet_info end = {
+					.pts = (int64_t)stream->association_packets,
+					.type = FFM_PACKET_ASSOCIATION_END,
+				};
+				if (os_process_pipe_write(stream->pipe, (const uint8_t *)&end, sizeof(end)) != sizeof(end))
+					code = OBS_OUTPUT_ENCODE_ERROR;
+			}
 			ret = voidglass_finish_helper(stream);
 			const bool opened = WaitForSingleObject(stream->file_opened_event, 0) == WAIT_OBJECT_0;
 			if (code || ret != FFM_SUCCESS || !dstr_is_empty(&stream->helper_error) ||
@@ -989,7 +1014,7 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 
 #ifdef _WIN32
 	struct vg_mux_proof proof;
-	const bool tagged = stream->proof_enabled && !codec_header;
+	const bool tagged = stream->mux_identity_enabled && !codec_header;
 	if (tagged) {
 		const uint32_t track = is_video ? 1 : (uint32_t)packet->track_idx + (stream->audio_only ? 1 : 2);
 		uint8_t *p = proof.bytes;
@@ -1013,10 +1038,12 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 			return false;
 		}
 		info.type = is_video ? FFM_PACKET_VIDEO_PROOF : FFM_PACKET_AUDIO_PROOF;
-		char hex[VG_PROOF_SIZE * 2 + 1];
-		obs_mux_proof_hex(proof.bytes, sizeof(proof.bytes), hex);
-		blog(LOG_INFO, "[VGQ1.send] encoder=%p token=%s pts=%" PRId64 " dts=%" PRId64,
-		     (void *)packet->encoder, hex, info.pts, info.dts);
+		if (stream->proof_diagnostics) {
+			char hex[VG_PROOF_SIZE * 2 + 1];
+			obs_mux_proof_hex(proof.bytes, sizeof(proof.bytes), hex);
+			blog(LOG_INFO, "[VGQ1.send] encoder=%p token=%s pts=%" PRId64 " dts=%" PRId64,
+			     (void *)packet->encoder, hex, info.pts, info.dts);
+		}
 	}
 #else
 	UNUSED_PARAMETER(codec_header);
@@ -1055,6 +1082,10 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 	}
 
 	stream->total_bytes += packet->size;
+#ifdef _WIN32
+	if (tagged && stream->association_receipt)
+		++stream->association_packets;
+#endif
 
 	if (stream->split_file)
 		stream->cur_size += packet->size;

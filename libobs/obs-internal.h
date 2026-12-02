@@ -1415,6 +1415,7 @@ struct obs_encoder {
 	struct deque audio_input_buffer[MAX_AV_PLANES];
 	struct obs_pcm_clock pcm_clock;
 	bool mux_proof_enabled;
+	bool mux_proof_diagnostics;
 	uint64_t mux_proof_ordinal;
 	uint8_t mux_proof_session[16];
 	uint8_t mux_proof_epoch[16];

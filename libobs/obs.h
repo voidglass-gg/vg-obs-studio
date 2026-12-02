@@ -2456,7 +2456,10 @@ EXPORT uint32_t obs_get_encoder_caps(const char *encoder_id);
 EXPORT uint32_t obs_encoder_get_caps(const obs_encoder_t *encoder);
 
 EXPORT void obs_encoder_packet_ref(struct encoder_packet *dst, struct encoder_packet *src);
-/** Bind this experimental encoder instance to a single recording session and clock epoch. */
+/** Bind encoded unit identities to a single recording session and clock epoch. */
+EXPORT bool obs_encoder_bind_mux_identity(obs_encoder_t *encoder, const uint8_t session[16], const uint8_t epoch[16],
+					  bool diagnostics);
+/** Enable the original qualification witnesses for this encoder. */
 EXPORT bool obs_encoder_bind_mux_proof(obs_encoder_t *encoder, const uint8_t session[16], const uint8_t epoch[16]);
 EXPORT void obs_encoder_packet_release(struct encoder_packet *packet);
 

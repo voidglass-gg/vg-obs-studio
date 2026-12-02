@@ -1331,25 +1331,36 @@ void full_stop(struct obs_encoder *encoder)
 	}
 }
 
-bool obs_encoder_bind_mux_proof(obs_encoder_t *encoder, const uint8_t session[16], const uint8_t epoch[16])
+bool obs_encoder_bind_mux_identity(obs_encoder_t *encoder, const uint8_t session[16], const uint8_t epoch[16],
+				   bool diagnostics)
 {
 	if (!encoder || !session || !epoch)
 		return false;
 	pthread_mutex_lock(&encoder->init_mutex);
-	if (!os_atomic_load_bool(&encoder->mux_proof_enabled)) {
+	const bool enabled = os_atomic_load_bool(&encoder->mux_proof_enabled);
+	if (!enabled) {
 		memcpy(encoder->mux_proof_session, session, 16);
 		memcpy(encoder->mux_proof_epoch, epoch, 16);
+	}
+	const bool same = memcmp(encoder->mux_proof_session, session, 16) == 0 &&
+			  memcmp(encoder->mux_proof_epoch, epoch, 16) == 0;
+	if (same && diagnostics && !os_atomic_load_bool(&encoder->mux_proof_diagnostics)) {
 		char session_hex[33], epoch_hex[33];
 		obs_mux_proof_hex(session, 16, session_hex);
 		obs_mux_proof_hex(epoch, 16, epoch_hex);
 		blog(LOG_INFO, "[VGQ1.bind] encoder=%p session=%s clock=1 epoch=%s", (void *)encoder, session_hex, epoch_hex);
-		/* The encode thread observes these immutable bytes after publication. */
-		os_atomic_set_bool(&encoder->mux_proof_enabled, true);
+		os_atomic_set_bool(&encoder->mux_proof_diagnostics, true);
 	}
-	const bool same = memcmp(encoder->mux_proof_session, session, 16) == 0 &&
-			  memcmp(encoder->mux_proof_epoch, epoch, 16) == 0;
+	/* The encode thread observes these immutable bytes after publication. */
+	if (!enabled)
+		os_atomic_set_bool(&encoder->mux_proof_enabled, true);
 	pthread_mutex_unlock(&encoder->init_mutex);
 	return same;
+}
+
+bool obs_encoder_bind_mux_proof(obs_encoder_t *encoder, const uint8_t session[16], const uint8_t epoch[16])
+{
+	return obs_encoder_bind_mux_identity(encoder, session, epoch, true);
 }
 
 void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt)
@@ -1432,7 +1443,7 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 					pkt->proof_native_ns ? OBS_PROOF_PRESENT : OBS_PROOF_UNOBSERVED;
 			}
 		}
-		if (prove)
+		if (prove && os_atomic_load_bool(&encoder->mux_proof_diagnostics))
 			blog(LOG_INFO, "[VGQ1.native] encoder=%p ordinal=%" PRIu64 " pts=%" PRId64 " dts=%" PRId64
 			     " base=%d/%d kind=%u ns=%" PRIu64 " status=%u", (void *)encoder, pkt->proof_ordinal,
 			     pkt->pts, pkt->dts, pkt->timebase_num, pkt->timebase_den,
@@ -1704,7 +1715,7 @@ fail:
 			uint64_t timestamp = obs_pcm_sample_time(raw->timestamp, (uint32_t)skip, encoder->samplerate);
 			const int64_t first = encoder->cur_pts + (int64_t)queued;
 			obs_pcm_observe(&encoder->pcm_clock, first, kept, timestamp);
-			if (os_atomic_load_bool(&encoder->mux_proof_enabled)) {
+			if (os_atomic_load_bool(&encoder->mux_proof_diagnostics)) {
 				/* Keep the actual sample extents: a single AAC access unit can
 				 * include portions of two mixer blocks separated by a pause. */
 				blog(LOG_INFO, "[VGQ1.pcm] encoder=%p first=%" PRId64 " count=%u raw_ns=%" PRIu64
