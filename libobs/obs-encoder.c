@@ -805,10 +805,11 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 
 	pthread_mutex_unlock(&encoder->callbacks_mutex);
 
-	encoder->encoder_packet_times.num = 0;
-
 	if (last) {
 		remove_connection(encoder, true);
+		/* A detached duplicate output must not erase the timing entries
+		 * still needed by the remaining encoder consumers. */
+		encoder->encoder_packet_times.num = 0;
 		pthread_mutex_unlock(&encoder->init_mutex);
 
 		struct obs_encoder_group *group = encoder->encoder_group;
@@ -1330,6 +1331,27 @@ void full_stop(struct obs_encoder *encoder)
 	}
 }
 
+bool obs_encoder_bind_mux_proof(obs_encoder_t *encoder, const uint8_t session[16], const uint8_t epoch[16])
+{
+	if (!encoder || !session || !epoch)
+		return false;
+	pthread_mutex_lock(&encoder->init_mutex);
+	if (!os_atomic_load_bool(&encoder->mux_proof_enabled)) {
+		memcpy(encoder->mux_proof_session, session, 16);
+		memcpy(encoder->mux_proof_epoch, epoch, 16);
+		char session_hex[33], epoch_hex[33];
+		obs_mux_proof_hex(session, 16, session_hex);
+		obs_mux_proof_hex(epoch, 16, epoch_hex);
+		blog(LOG_INFO, "[VGQ1.bind] encoder=%p session=%s clock=1 epoch=%s", (void *)encoder, session_hex, epoch_hex);
+		/* The encode thread observes these immutable bytes after publication. */
+		os_atomic_set_bool(&encoder->mux_proof_enabled, true);
+	}
+	const bool same = memcmp(encoder->mux_proof_session, session, 16) == 0 &&
+			  memcmp(encoder->mux_proof_epoch, epoch, 16) == 0;
+	pthread_mutex_unlock(&encoder->init_mutex);
+	return same;
+}
+
 void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt)
 {
 	if (!success) {
@@ -1339,6 +1361,14 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 	}
 
 	if (received) {
+		const bool prove = os_atomic_load_bool(&encoder->mux_proof_enabled);
+		if (prove) {
+			pkt->proof_ordinal = ++encoder->mux_proof_ordinal;
+			pkt->proof_native_ns = 0;
+			pkt->proof_status = OBS_PROOF_UNOBSERVED;
+			memcpy(pkt->proof_session, encoder->mux_proof_session, 16);
+			memcpy(pkt->proof_clock_epoch, encoder->mux_proof_epoch, 16);
+		}
 		if (!encoder->first_received) {
 			encoder->offset_usec = packet_dts_usec(pkt);
 			encoder->first_received = true;
@@ -1353,6 +1383,10 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 			pkt->audio_encoder_pts = pkt->pts;
 			if (pkt->timebase_num == 1 && (uint32_t)pkt->timebase_den == encoder->samplerate)
 				pkt->audio_sample_timestamp = obs_pcm_lookup(&encoder->pcm_clock, pkt->pts, encoder->samplerate);
+			if (prove)
+				pkt->proof_status = (pkt->timebase_num != 1 || (uint32_t)pkt->timebase_den != encoder->samplerate)
+					? OBS_PROOF_PCM_TIMEBASE
+					: obs_pcm_prove(&encoder->pcm_clock, pkt->pts, encoder->samplerate, &pkt->proof_native_ns);
 		}
 
 		pthread_mutex_lock(&encoder->pause.mutex);
@@ -1367,6 +1401,19 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 		struct encoder_packet_time *ept = NULL;
 		bool found_ept = false;
 		if (pkt->type == OBS_ENCODER_VIDEO) {
+			/* Keep all colliding pending observations ambiguous after the
+			 * original timing API consumes the first candidate. */
+			if (prove) {
+				struct encoder_packet_time *first = NULL;
+				for (size_t i = 0; i < encoder->encoder_packet_times.num; ++i) {
+					struct encoder_packet_time *candidate = &encoder->encoder_packet_times.array[i];
+					if (candidate->pts != pkt->pts)
+						continue;
+					if (first)
+						first->proof_ambiguous = candidate->proof_ambiguous = true;
+					first = candidate;
+				}
+			}
 			for (size_t i = encoder->encoder_packet_times.num; i > 0; i--) {
 				ept = &encoder->encoder_packet_times.array[i - 1];
 				if (ept->pts == pkt->pts) {
@@ -1379,7 +1426,17 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 			if (!found_ept)
 				blog(LOG_DEBUG, "%s: Encoder packet timing for PTS %" PRId64 " not found", __FUNCTION__,
 				     pkt->pts);
+			if (prove && found_ept) {
+				pkt->proof_native_ns = ept_local.proof_ambiguous ? 0 : ept_local.cts;
+				pkt->proof_status = ept_local.proof_ambiguous ? OBS_PROOF_AMBIGUOUS :
+					pkt->proof_native_ns ? OBS_PROOF_PRESENT : OBS_PROOF_UNOBSERVED;
+			}
 		}
+		if (prove)
+			blog(LOG_INFO, "[VGQ1.native] encoder=%p ordinal=%" PRIu64 " pts=%" PRId64 " dts=%" PRId64
+			     " base=%d/%d kind=%u ns=%" PRIu64 " status=%u", (void *)encoder, pkt->proof_ordinal,
+			     pkt->pts, pkt->dts, pkt->timebase_num, pkt->timebase_den,
+			     pkt->type == OBS_ENCODER_VIDEO ? 1u : 2u, pkt->proof_native_ns, (unsigned)pkt->proof_status);
 
 		pthread_mutex_lock(&encoder->callbacks_mutex);
 

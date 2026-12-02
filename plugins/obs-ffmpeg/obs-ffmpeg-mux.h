@@ -76,6 +76,11 @@ struct ffmpeg_muxer {
 	bool helper_closed_file;
 	pthread_mutex_t observer_mutex;
 	bool exclusive_started;
+	bool proof_enabled;
+	uint8_t proof_session[16];
+	uint8_t proof_epoch[16];
+	uint32_t proof_output;
+	uint32_t proof_generation;
 	void (*packet_observer)(void *, const struct encoder_packet *);
 	void *packet_observer_data;
 #endif

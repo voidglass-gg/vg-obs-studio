@@ -15,6 +15,7 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 #include "ffmpeg-mux/ffmpeg-mux.h"
+#include "ffmpeg-mux/mux-proof.h"
 #include "obs-ffmpeg-mux.h"
 #include "obs-ffmpeg-formats.h"
 
@@ -221,6 +222,40 @@ static void split_file_proc(void *data, calldata_t *cd)
 	os_atomic_set_bool(&stream->manual_split, true);
 }
 
+#ifdef _WIN32
+static bool proof_uuid(const char *text, uint8_t bytes[16])
+{
+	if (strlen(text) != 36)
+		return false;
+	bool nonzero = false;
+	size_t index = 0;
+	for (size_t i = 0; i < 36; ++i) {
+		if (i == 8 || i == 13 || i == 18 || i == 23) {
+			if (text[i] != '-')
+				return false;
+			continue;
+		}
+		const char c = text[i];
+		unsigned value;
+		if (c >= '0' && c <= '9')
+			value = c - '0';
+		else if (c >= 'a' && c <= 'f')
+			value = c - 'a' + 10;
+		else if (c >= 'A' && c <= 'F')
+			value = c - 'A' + 10;
+		else
+			return false;
+		if ((index & 1) == 0)
+			bytes[index / 2] = (uint8_t)(value << 4);
+		else
+			bytes[index / 2] |= (uint8_t)value;
+		nonzero |= value != 0;
+		++index;
+	}
+	return nonzero;
+}
+#endif
+
 static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 {
 	struct ffmpeg_muxer *stream = bzalloc(sizeof(*stream));
@@ -229,6 +264,25 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 
 	if (obs_output_get_flags(output) & OBS_OUTPUT_SERVICE)
 		stream->is_network = true;
+
+#ifdef _WIN32
+	if (obs_data_has_user_value(settings, "voidglass_proof_session")) {
+		const long long id = obs_data_get_int(settings, "voidglass_proof_output");
+		const long long gen = obs_data_get_int(settings, "voidglass_proof_generation");
+		const char *session = obs_data_get_string(settings, "voidglass_proof_session");
+		const char *epoch = obs_data_get_string(settings, "voidglass_proof_epoch");
+		if (stream->is_network || (!stream->audio_only && !obs_data_get_bool(settings, "voidglass_exclusive")) ||
+		    id <= 0 || id > UINT32_MAX || gen <= 0 || gen > UINT32_MAX ||
+		    !proof_uuid(session, stream->proof_session) || !proof_uuid(epoch, stream->proof_epoch)) {
+			obs_output_set_last_error(output, "experimental proof requires local exclusive output, UUID session/epoch and positive 32-bit output/generation IDs");
+			bfree(stream);
+			return NULL;
+		}
+		stream->proof_enabled = true;
+		stream->proof_output = (uint32_t)id;
+		stream->proof_generation = (uint32_t)gen;
+	}
+#endif
 
 	signal_handler_t *sh = obs_output_get_signal_handler(output);
 	signal_handler_add(sh, "void file_changed(string next_file)");
@@ -471,6 +525,8 @@ static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **
 	add_stream_key(*args, stream);
 	add_muxer_params(*args, stream);
 #ifdef _WIN32
+	if (stream->proof_enabled)
+		os_process_args_add_arg(*args, "--vg-proof");
 	if (stream->file_opened_event)
 		os_process_args_add_arg(*args, stream->file_opened_event_name);
 #endif
@@ -586,6 +642,27 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 	const char *path = obs_data_get_string(settings, "path");
 
 	update_encoder_settings(stream, path);
+
+#ifdef _WIN32
+	if (stream->proof_enabled) {
+		const char *ext = strrchr(path, '.');
+		if (!ext || (astrcmpi(ext, ".mkv") && astrcmpi(ext, ".mka"))) {
+			obs_output_set_last_error(stream->output, "VGQ1 requires a Matroska destination");
+			return false;
+		}
+		obs_encoder_t *encoder = obs_output_get_video_encoder(stream->output);
+		bool bound = !encoder || obs_encoder_bind_mux_proof(encoder, stream->proof_session, stream->proof_epoch);
+		for (size_t i = 0; bound && i < MAX_AUDIO_MIXES; ++i) {
+			encoder = obs_output_get_audio_encoder(stream->output, i);
+			if (encoder)
+				bound = obs_encoder_bind_mux_proof(encoder, stream->proof_session, stream->proof_epoch);
+		}
+		if (!bound) {
+			obs_output_set_last_error(stream->output, "VGQ1 encoder has a conflicting session or clock epoch");
+			return false;
+		}
+	}
+#endif
 
 	if (!obs_output_can_begin_data_capture(stream->output, 0))
 		return false;
@@ -898,7 +975,7 @@ static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, boo
 	obs_data_release(settings);
 }
 
-bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
+static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_packet *packet, bool codec_header)
 {
 	bool is_video = packet->type == OBS_ENCODER_VIDEO;
 	size_t ret;
@@ -909,6 +986,41 @@ bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 				       .index = (int)packet->track_idx,
 				       .type = is_video ? FFM_PACKET_VIDEO : FFM_PACKET_AUDIO,
 				       .keyframe = packet->keyframe};
+
+#ifdef _WIN32
+	struct vg_mux_proof proof;
+	const bool tagged = stream->proof_enabled && !codec_header;
+	if (tagged) {
+		const uint32_t track = is_video ? 1 : (uint32_t)packet->track_idx + (stream->audio_only ? 1 : 2);
+		uint8_t *p = proof.bytes;
+		memcpy(p, "VGQ1", 4);
+		memcpy(p + 4, packet->proof_session, 16);
+		AV_WB32(p + 20, stream->proof_output);
+		AV_WB32(p + 24, stream->proof_generation);
+		AV_WB32(p + 28, track);
+		AV_WB64(p + 32, packet->proof_ordinal);
+		AV_WB64(p + 40, packet->proof_native_ns);
+		p[48] = is_video ? 1 : 2;
+		p[49] = 1; /* OBS Windows QPC expressed in nanoseconds */
+		p[50] = packet->proof_status;
+		p[51] = 0;
+		memcpy(p + 52, packet->proof_clock_epoch, 16);
+		if (!vg_valid_proof(&proof, track, is_video) || packet->size > INT_MAX ||
+		    memcmp(packet->proof_session, stream->proof_session, 16) ||
+		    memcmp(packet->proof_clock_epoch, stream->proof_epoch, 16)) {
+			warn("invalid mux proof");
+			signal_failure(stream);
+			return false;
+		}
+		info.type = is_video ? FFM_PACKET_VIDEO_PROOF : FFM_PACKET_AUDIO_PROOF;
+		char hex[VG_PROOF_SIZE * 2 + 1];
+		obs_mux_proof_hex(proof.bytes, sizeof(proof.bytes), hex);
+		blog(LOG_INFO, "[VGQ1.send] encoder=%p token=%s pts=%" PRId64 " dts=%" PRId64,
+		     (void *)packet->encoder, hex, info.pts, info.dts);
+	}
+#else
+	UNUSED_PARAMETER(codec_header);
+#endif
 
 	if (stream->split_file) {
 		if (is_video) {
@@ -927,6 +1039,14 @@ bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 		return false;
 	}
 
+#ifdef _WIN32
+	if (tagged && os_process_pipe_write(stream->pipe, proof.bytes, sizeof(proof.bytes)) != sizeof(proof.bytes)) {
+		warn("incomplete mux proof pipe write");
+		signal_failure(stream);
+		return false;
+	}
+#endif
+
 	ret = os_process_pipe_write(stream->pipe, packet->data, packet->size);
 	if (ret != packet->size) {
 		warn("os_process_pipe_write for packet data failed");
@@ -942,13 +1062,18 @@ bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 	return true;
 }
 
+bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
+{
+	return write_packet_internal(stream, packet, false);
+}
+
 static bool send_audio_headers(struct ffmpeg_muxer *stream, obs_encoder_t *aencoder, size_t idx)
 {
 	struct encoder_packet packet = {.type = OBS_ENCODER_AUDIO, .timebase_den = 1, .track_idx = idx};
 
 	if (!obs_encoder_get_extra_data(aencoder, &packet.data, &packet.size))
 		return false;
-	return write_packet(stream, &packet);
+	return write_packet_internal(stream, &packet, true);
 }
 
 static bool send_video_headers(struct ffmpeg_muxer *stream)
@@ -959,7 +1084,7 @@ static bool send_video_headers(struct ffmpeg_muxer *stream)
 
 	if (!obs_encoder_get_extra_data(vencoder, &packet.data, &packet.size))
 		return false;
-	return write_packet(stream, &packet);
+	return write_packet_internal(stream, &packet, true);
 }
 
 bool send_headers(struct ffmpeg_muxer *stream)

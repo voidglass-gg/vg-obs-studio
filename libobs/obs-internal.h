@@ -1414,6 +1414,10 @@ struct obs_encoder {
 
 	struct deque audio_input_buffer[MAX_AV_PLANES];
 	struct obs_pcm_clock pcm_clock;
+	bool mux_proof_enabled;
+	uint64_t mux_proof_ordinal;
+	uint8_t mux_proof_session[16];
+	uint8_t mux_proof_epoch[16];
 	uint8_t *audio_output_buffer[MAX_AV_PLANES];
 
 	/* if a video encoder is paired with an audio encoder, make it start
