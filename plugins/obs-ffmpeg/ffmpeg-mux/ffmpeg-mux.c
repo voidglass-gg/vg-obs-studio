@@ -216,7 +216,7 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 	bool success = true;
 	if (ffm->initialized) {
 		const int ret = av_write_trailer(ffm->output);
-		if (strict) {
+		if (strict || ffm->io.active) {
 			if (ret < 0) {
 				fprintf(stderr, "voidglass mux error: write trailer: %s\n", av_err2str(ret));
 				success = false;
@@ -241,7 +241,7 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 		os_event_signal(ffm->io.new_data_available_event);
 		pthread_mutex_unlock(&ffm->io.data_mutex);
 		pthread_join(ffm->io.io_thread, NULL);
-		if (strict && os_atomic_load_bool(&ffm->io.output_error))
+		if (os_atomic_load_bool(&ffm->io.output_error))
 			success = false;
 
 		// Cleanup everything else
@@ -708,6 +708,26 @@ static inline bool ffmpeg_mux_get_extra_data(struct ffmpeg_mux *ffm)
 
 #define CHUNK_SIZE 1048576
 
+static bool file_operation_ok(struct ffmpeg_mux *ffm, bool success, const char *operation)
+{
+	if (success && !ferror(ffm->io.output_file))
+		return true;
+
+	/* A reposition can return success even when its implicit flush set the stream's error flag. */
+	const char *error = success ? "buffered output stream error" : strerror(errno ? errno : EIO);
+	fprintf(stderr, "voidglass mux error: %s '%s': %s\n", operation, ffm->params.printable_file.array, error);
+	return false;
+}
+
+static void fail_file_output(struct io_buffer *io)
+{
+	/* Keep the failure until the producer has joined the I/O thread and checked finalization. */
+	pthread_mutex_lock(&io->data_mutex);
+	os_atomic_set_bool(&io->output_error, true);
+	os_event_signal(io->buffer_space_available_event);
+	pthread_mutex_unlock(&io->data_mutex);
+}
+
 static void *ffmpeg_mux_io_thread(void *data)
 {
 	struct ffmpeg_mux *ffm = data;
@@ -715,7 +735,6 @@ static void *ffmpeg_mux_io_thread(void *data)
 	// Chunk collects the writes into a larger batch
 	size_t chunk_used = 0;
 
-	const bool strict = ffm->params.proof || ffm->params.association || ffm->params.file_open_event != NULL;
 	unsigned char *chunk = malloc(CHUNK_SIZE);
 	if (!chunk) {
 		fprintf(stderr, "voidglass mux error: allocate output buffer\n");
@@ -811,10 +830,9 @@ static void *ffmpeg_mux_io_thread(void *data)
 
 			// Seek if we need to
 			if (want_seek) {
-				if (os_fseeki64(ffm->io.output_file, next_seek_position, SEEK_SET) != 0 && strict) {
-					fprintf(stderr, "voidglass mux error: seek: %s\n", strerror(errno));
+				const int seek = os_fseeki64(ffm->io.output_file, next_seek_position, SEEK_SET);
+				if (!file_operation_ok(ffm, seek == 0, "seek"))
 					goto error;
-				}
 
 				// Update the next virtual position, making sure to take
 				// into account the size of the chunk we're about to write.
@@ -824,11 +842,9 @@ static void *ffmpeg_mux_io_thread(void *data)
 			}
 
 			// Write the current chunk to the output file
-			if (fwrite(chunk, chunk_used, 1, ffm->io.output_file) != 1) {
-				fprintf(stderr, "voidglass mux error: write '%s': %s\n", ffm->params.printable_file.array,
-					strerror(errno));
+			const size_t written = fwrite(chunk, 1, chunk_used, ffm->io.output_file);
+			if (!file_operation_ok(ffm, written == chunk_used, "write"))
 				goto error;
-			}
 
 			chunk_used = 0;
 			force_flush_chunk = false;
@@ -839,22 +855,18 @@ static void *ffmpeg_mux_io_thread(void *data)
 			break;
 	}
 
-	if (strict && fflush(ffm->io.output_file) != 0) {
-		fprintf(stderr, "voidglass mux error: flush file: %s\n", strerror(errno));
+	if (!file_operation_ok(ffm, fflush(ffm->io.output_file) == 0, "flush file"))
 		goto error;
-	}
 	goto close_file;
 
 error:
-	pthread_mutex_lock(&ffm->io.data_mutex);
-	os_atomic_set_bool(&ffm->io.output_error, true);
-	os_event_signal(ffm->io.buffer_space_available_event);
-	pthread_mutex_unlock(&ffm->io.data_mutex);
+	fail_file_output(&ffm->io);
 close_file:
 	free(chunk);
-	if (fclose(ffm->io.output_file) != 0 && strict) {
-		fprintf(stderr, "voidglass mux error: close file: %s\n", strerror(errno));
-		os_atomic_set_bool(&ffm->io.output_error, true);
+	if (fclose(ffm->io.output_file) != 0 && !os_atomic_load_bool(&ffm->io.output_error)) {
+		fprintf(stderr, "voidglass mux error: close file '%s': %s\n", ffm->params.printable_file.array,
+			strerror(errno ? errno : EIO));
+		fail_file_output(&ffm->io);
 	}
 	return NULL;
 }
@@ -864,11 +876,13 @@ static int64_t ffmpeg_mux_seek_av_buffer(void *opaque, int64_t offset, int whenc
 	struct ffmpeg_mux *ffm = opaque;
 
 	// If the output thread failed, signal that back up the stack
-	if (os_atomic_load_bool(&ffm->io.output_error))
-		return -1;
+	pthread_mutex_lock(&ffm->io.data_mutex);
+	if (os_atomic_load_bool(&ffm->io.output_error)) {
+		pthread_mutex_unlock(&ffm->io.data_mutex);
+		return AVERROR(EIO);
+	}
 
 	// Update where the next write should go
-	pthread_mutex_lock(&ffm->io.data_mutex);
 	if (whence == SEEK_SET)
 		ffm->io.next_pos = offset;
 	else if (whence == SEEK_CUR)
@@ -1273,19 +1287,18 @@ static inline bool read_change_file(struct ffmpeg_mux *ffm, uint32_t size, struc
 	fprintf(stderr, "info: New output file name: %s\n", filename->buf);
 #endif
 
-	int ret;
+	if (!ffmpeg_mux_free(ffm, true))
+		return false;
+
 	char *argv1_backup = argv[1];
 	argv[1] = (char *)filename->buf;
 
-	ffmpeg_mux_free(ffm, true);
-
-	ret = ffmpeg_mux_init(ffm, argc, argv);
+	const int ret = ffmpeg_mux_init(ffm, argc, argv);
+	argv[1] = argv1_backup;
 	if (ret != FFM_SUCCESS) {
 		fprintf(stderr, "Couldn't initialize muxer\n");
 		return false;
 	}
-
-	argv[1] = argv1_backup;
 
 	return true;
 }
@@ -1335,6 +1348,7 @@ int main(int argc, char *argv[])
 	const bool association = ffm.params.association;
 	const bool expect_identity = ffm.params.proof || association;
 	const bool strict = exclusive || expect_identity;
+	bool local_file = ffm.io.active;
 	bool association_end = false;
 	while (!fail) {
 		size_t size = safe_read(&info, sizeof(info));
@@ -1370,6 +1384,7 @@ int main(int argc, char *argv[])
 				fail = true;
 			} else {
 				fail = !read_change_file(&ffm, info.size, &rb_filename, argc, argv);
+				local_file = local_file || ffm.io.active;
 			}
 			continue;
 		}
@@ -1407,5 +1422,5 @@ int main(int argc, char *argv[])
 		free(argv[i]);
 	free(argv);
 #endif
-	return strict && (fail || !finalized) ? FFM_ERROR : FFM_SUCCESS;
+	return (strict || local_file) && (fail || !finalized) ? FFM_ERROR : FFM_SUCCESS;
 }
