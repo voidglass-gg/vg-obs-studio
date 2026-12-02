@@ -15,7 +15,7 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 #include "ffmpeg-mux/ffmpeg-mux.h"
-#include "ffmpeg-mux/mux-proof.h"
+#include "ffmpeg-mux/mux-pcm.h"
 #include "obs-ffmpeg-mux.h"
 #include "obs-ffmpeg-formats.h"
 
@@ -529,7 +529,7 @@ static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **
 	add_muxer_params(*args, stream);
 #ifdef _WIN32
 	if (stream->association_receipt) {
-		os_process_args_add_arg(*args, "--vg-association");
+		os_process_args_add_arg(*args, "--vg-association-v2");
 		if (stream->proof_diagnostics)
 			os_process_args_add_arg(*args, "--vg-proof-diagnostics");
 	} else if (stream->mux_identity_enabled) {
@@ -667,9 +667,14 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 								      stream->proof_diagnostics);
 		for (size_t i = 0; bound && i < MAX_AUDIO_MIXES; ++i) {
 			encoder = obs_output_get_audio_encoder(stream->output, i);
-			if (encoder)
+			if (encoder) {
 				bound = obs_encoder_bind_mux_identity(encoder, stream->proof_session, stream->proof_epoch,
 								      stream->proof_diagnostics);
+				if (bound && stream->association_receipt && !obs_encoder_enable_pcm_provenance(encoder)) {
+					obs_output_set_last_error(stream->output, "cannot enable encoder PCM provenance");
+					return false;
+				}
+			}
 		}
 		if (!bound) {
 			obs_output_set_last_error(stream->output, "mux identity conflicts with the encoder session or clock epoch");
@@ -1000,6 +1005,48 @@ static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, boo
 	obs_data_release(settings);
 }
 
+#ifdef _WIN32
+static size_t pack_pcm(uint8_t *pcm, const struct encoder_packet *packet, const struct vg_mux_proof *proof)
+{
+	const struct obs_pcm_provenance *source = packet->pcm_provenance;
+	const uint32_t samples = source ? source->samples : packet->pcm_provenance_samples;
+	const uint32_t rate = source ? source->rate : packet->pcm_provenance_rate;
+	const uint32_t storage_status = packet->pcm_provenance_status;
+	if (!source && storage_status != OBS_PCM_STORAGE_LIMIT)
+		return 0;
+	const uint32_t count = source ? source->count : 1;
+	if (!count || count > OBS_PCM_MAX_FRAGMENTS || (source && (!source->fragments || storage_status)))
+		return 0;
+
+	AV_WB64(pcm, (uint64_t)(source ? source->first : packet->audio_encoder_pts));
+	AV_WB32(pcm + 8, samples);
+	AV_WB32(pcm + 12, rate);
+	AV_WB32(pcm + 16, (uint32_t)(source ? source->timebase_num : packet->timebase_num));
+	AV_WB32(pcm + 20, (uint32_t)(source ? source->timebase_den : packet->timebase_den));
+	AV_WB32(pcm + 24, count);
+	AV_WB32(pcm + 28, storage_status);
+	const struct obs_pcm_fragment missing = {.count = samples, .status = storage_status};
+	for (uint32_t i = 0; i < count; ++i) {
+		const struct obs_pcm_fragment *f = source ? &source->fragments[i] : &missing;
+		uint8_t *out = pcm + VG_PCM_HEADER_SIZE + i * VG_PCM_FRAGMENT_SIZE;
+		AV_WB32(out, f->offset);
+		AV_WB32(out + 4, f->count);
+		AV_WB32(out + 8, f->raw_offset);
+		AV_WB32(out + 12, f->raw_frames);
+		AV_WB32(out + 16, f->retained_offset);
+		AV_WB32(out + 20, f->retained_frames);
+		AV_WB32(out + 24, f->status);
+		AV_WB64(out + 28, f->block);
+		AV_WB64(out + 36, f->raw_ns);
+		AV_WB64(out + 44, f->native_ns);
+		AV_WB64(out + 52, f->pause_ns);
+		AV_WB64(out + 60, f->resume_ns);
+	}
+	const size_t size = VG_PCM_HEADER_SIZE + count * VG_PCM_FRAGMENT_SIZE;
+	return vg_valid_pcm(pcm, size, proof, rate, samples) ? size : 0;
+}
+#endif
+
 static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_packet *packet, bool codec_header)
 {
 	bool is_video = packet->type == OBS_ENCODER_VIDEO;
@@ -1014,6 +1061,8 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 
 #ifdef _WIN32
 	struct vg_mux_proof proof;
+	uint8_t pcm[4 + VG_PCM_MAX_SIZE];
+	size_t pcm_size = 0;
 	const bool tagged = stream->mux_identity_enabled && !codec_header;
 	if (tagged) {
 		const uint32_t track = is_video ? 1 : (uint32_t)packet->track_idx + (stream->audio_only ? 1 : 2);
@@ -1038,6 +1087,16 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 			return false;
 		}
 		info.type = is_video ? FFM_PACKET_VIDEO_PROOF : FFM_PACKET_AUDIO_PROOF;
+		if (stream->association_receipt && !is_video) {
+			pcm_size = pack_pcm(pcm + 4, packet, &proof);
+			if (!pcm_size) {
+				warn("invalid PCM provenance");
+				signal_failure(stream);
+				return false;
+			}
+			AV_WB32(pcm, (uint32_t)pcm_size);
+			info.type = FFM_PACKET_AUDIO_PCM_PROOF;
+		}
 		if (stream->proof_diagnostics) {
 			char hex[VG_PROOF_SIZE * 2 + 1];
 			obs_mux_proof_hex(proof.bytes, sizeof(proof.bytes), hex);
@@ -1069,6 +1128,11 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 #ifdef _WIN32
 	if (tagged && os_process_pipe_write(stream->pipe, proof.bytes, sizeof(proof.bytes)) != sizeof(proof.bytes)) {
 		warn("incomplete mux proof pipe write");
+		signal_failure(stream);
+		return false;
+	}
+	if (pcm_size && os_process_pipe_write(stream->pipe, pcm, pcm_size + 4) != pcm_size + 4) {
+		warn("incomplete PCM provenance pipe write");
 		signal_failure(stream);
 		return false;
 	}

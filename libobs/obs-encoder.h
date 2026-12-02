@@ -31,6 +31,7 @@ extern "C" {
 
 struct obs_encoder;
 typedef struct obs_encoder obs_encoder_t;
+struct obs_pcm_provenance;
 
 #define OBS_ENCODER_CAP_DEPRECATED (1 << 0)
 #define OBS_ENCODER_CAP_PASS_TEXTURE (1 << 1)
@@ -154,6 +155,12 @@ struct encoder_packet {
 	uint8_t proof_status;
 	uint8_t proof_session[16];
 	uint8_t proof_clock_epoch[16];
+	/* PCM input evidence follows this packet through the encoded output queues.
+	 * Audio encoder callbacks borrow it until return. Packet refs retain it. */
+	const struct obs_pcm_provenance *pcm_provenance;
+	uint32_t pcm_provenance_samples;
+	uint32_t pcm_provenance_rate;
+	uint8_t pcm_provenance_status;
 };
 
 /** Encoder input frame */

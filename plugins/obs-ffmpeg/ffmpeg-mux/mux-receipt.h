@@ -11,9 +11,13 @@ struct vg_mux_receipt {
 	uint64_t *last_ordinal;
 	uint64_t accepted;
 	uint64_t written;
+	size_t pending_bytes;
+	bool pcm_provenance;
 	bool failed;
 };
 
 bool vg_mux_receipt_open(struct vg_mux_receipt *receipt, AVFormatContext *output, const char *path);
 bool vg_mux_receipt_attach(struct vg_mux_receipt *receipt, AVPacket *packet, const struct vg_mux_proof *identity);
+bool vg_mux_receipt_attach_pcm(struct vg_mux_receipt *receipt, AVPacket *packet, const struct vg_mux_proof *identity,
+			       const uint8_t *pcm, size_t pcm_size);
 bool vg_mux_receipt_finish(struct vg_mux_receipt *receipt, bool media_closed);

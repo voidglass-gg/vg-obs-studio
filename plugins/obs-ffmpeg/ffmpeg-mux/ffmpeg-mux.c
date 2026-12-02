@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "ffmpeg-mux.h"
+#include "mux-pcm.h"
 #include "mux-receipt.h"
 
 #include <util/threading.h>
@@ -101,6 +102,7 @@ struct main_params {
 	const char *file_open_event;
 	bool proof;
 	bool association;
+	bool pcm_provenance;
 	bool proof_diagnostics;
 	int codec_tag;
 };
@@ -440,9 +442,11 @@ static bool init_params(int *argc, char ***argv, struct main_params *params, str
 	av_log_set_callback(ffmpeg_log_callback);
 
 	get_opt_str(argc, argv, &params->muxer_settings, "muxer settings");
-	if (*argc > 0 && (!strcmp(**argv, "--vg-proof") || !strcmp(**argv, "--vg-association"))) {
+	if (*argc > 0 && (!strcmp(**argv, "--vg-proof") || !strcmp(**argv, "--vg-association") ||
+			  !strcmp(**argv, "--vg-association-v2"))) {
 		params->proof = !strcmp(**argv, "--vg-proof");
 		params->association = !params->proof;
+		params->pcm_provenance = !strcmp(**argv, "--vg-association-v2");
 		(*argc)--;
 		(*argv)++;
 	}
@@ -1121,6 +1125,7 @@ static int ffmpeg_mux_init_context(struct ffmpeg_mux *ffm)
 	if (!init_streams(ffm))
 		return FFM_ERROR;
 
+	ffm->receipt.pcm_provenance = ffm->params.pcm_provenance;
 	if (ffm->params.association && (!ffm->params.file_open_event ||
 	    !vg_mux_receipt_open(&ffm->receipt, ffm->output, ffm->params.file)))
 		return FFM_ERROR;
@@ -1203,7 +1208,7 @@ static inline int64_t rescale_ts(struct ffmpeg_mux *ffm, AVRational codec_time_b
 }
 
 static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struct ffm_packet_info *info,
-				     const struct vg_mux_proof *proof)
+				     const struct vg_mux_proof *proof, const uint8_t *pcm, size_t pcm_size)
 {
 	int idx = get_index(ffm, info);
 
@@ -1237,7 +1242,12 @@ static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struc
 			return false;
 		}
 		if (ffm->params.association) {
-			if (!vg_mux_receipt_attach(&ffm->receipt, ffm->packet, proof)) {
+			if (pcm_size && !vg_valid_pcm(pcm, pcm_size, proof, (uint32_t)ffm->audio[info->index].sample_rate,
+						      (uint32_t)ffm->audio[info->index].frame_size)) {
+				fputs("voidglass mux error: inconsistent PCM provenance\n", stderr);
+				return false;
+			}
+			if (!vg_mux_receipt_attach_pcm(&ffm->receipt, ffm->packet, proof, pcm, pcm_size)) {
 				fputs("voidglass mux error: cannot attach native unit identity\n", stderr);
 				return false;
 			}
@@ -1389,19 +1399,35 @@ int main(int argc, char *argv[])
 			continue;
 		}
 
-		const bool tagged = info.type == FFM_PACKET_VIDEO_PROOF || info.type == FFM_PACKET_AUDIO_PROOF;
+		const bool tagged_video = info.type == FFM_PACKET_VIDEO_PROOF;
+		const bool tagged_pcm = info.type == FFM_PACKET_AUDIO_PCM_PROOF;
+		const bool tagged = tagged_video || tagged_pcm || info.type == FFM_PACKET_AUDIO_PROOF;
 		struct vg_mux_proof proof;
 		if (expect_identity != tagged || (tagged && (info.size == 0 || info.size > INT_MAX ||
+		    tagged_pcm != (ffm.params.pcm_provenance && !tagged_video) ||
 		    safe_read(proof.bytes, sizeof(proof.bytes)) != sizeof(proof.bytes)))) {
 			fprintf(stderr, "voidglass mux error: missing, truncated or unexpected proof\n");
 			fail = true;
 			break;
 		}
 		if (tagged)
-			info.type = info.type == FFM_PACKET_VIDEO_PROOF ? FFM_PACKET_VIDEO : FFM_PACKET_AUDIO;
+			info.type = tagged_video ? FFM_PACKET_VIDEO : FFM_PACKET_AUDIO;
+		uint8_t pcm[VG_PCM_MAX_SIZE];
+		size_t pcm_size = 0;
+		if (tagged_pcm) {
+			uint8_t length[4];
+			if (safe_read(length, sizeof(length)) == sizeof(length))
+				pcm_size = AV_RB32(length);
+			if (pcm_size < VG_PCM_HEADER_SIZE + VG_PCM_FRAGMENT_SIZE || pcm_size > sizeof(pcm) ||
+			    safe_read(pcm, pcm_size) != pcm_size) {
+				fputs("voidglass mux error: invalid or incomplete PCM provenance length\n", stderr);
+				fail = true;
+				break;
+			}
+		}
 		resize_buf_resize(&rb, info.size);
 		if (safe_read(rb.buf, info.size) == info.size) {
-			fail = !ffmpeg_mux_packet(&ffm, rb.buf, &info, tagged ? &proof : NULL);
+			fail = !ffmpeg_mux_packet(&ffm, rb.buf, &info, tagged ? &proof : NULL, pcm, pcm_size);
 		} else {
 			fprintf(stderr, "voidglass mux error: incomplete media packet\n");
 			fail = true;

@@ -1,4 +1,5 @@
 #include "mux-receipt.h"
+#include "mux-pcm.h"
 
 #include <util/dstr.h>
 #include <util/platform.h>
@@ -10,8 +11,13 @@
 
 struct receipt_unit {
 	struct vg_mux_proof identity;
+	size_t pcm_size;
 	bool written;
 };
+
+/* The AVFormat interleaver and cached AAC own the references until write,
+ * flush or cleanup. Limit V2 metadata in flight independently of timestamps. */
+#define VG_RECEIPT_MAX_PENDING (4u * 1024u * 1024u)
 
 #if defined(_WIN32) && LIBAVFORMAT_VERSION_MAJOR == 61
 /* Private ABI provided by the patch for libavformat 7.1.1. */
@@ -25,21 +31,25 @@ static void observe_block(void *opaque, const AVPacket *packet, unsigned track, 
 	if (receipt->failed)
 		return;
 
-	struct receipt_unit *unit = packet->opaque_ref && packet->opaque_ref->size == sizeof(*unit)
+	struct receipt_unit *unit = packet->opaque_ref && packet->opaque_ref->size >= sizeof(*unit)
 					    ? (struct receipt_unit *)packet->opaque_ref->data
 					    : NULL;
-	if (!unit || unit->written || track != AV_RB32(unit->identity.bytes + 28) || !track_uid || block_offset < 0) {
+	if (!unit || unit->written || unit->pcm_size != packet->opaque_ref->size - sizeof(*unit) ||
+	    track != AV_RB32(unit->identity.bytes + 28) || !track_uid || block_offset < 0) {
 		receipt->failed = true;
 		return;
 	}
 
-	uint8_t row[VG_PROOF_SIZE + 32];
+	uint8_t row[VG_PROOF_SIZE + 32 + 4];
 	memcpy(row, unit->identity.bytes, VG_PROOF_SIZE);
 	AV_WB64(row + VG_PROOF_SIZE, track_uid);
 	AV_WB64(row + VG_PROOF_SIZE + 8, cluster);
 	AV_WB64(row + VG_PROOF_SIZE + 16, (uint64_t)block_offset);
 	AV_WB64(row + VG_PROOF_SIZE + 24, (uint64_t)timestamp);
-	if (fwrite(row, 1, sizeof(row), receipt->file) != sizeof(row)) {
+	AV_WB32(row + VG_PROOF_SIZE + 32, (uint32_t)unit->pcm_size);
+	const size_t row_size = receipt->pcm_provenance ? sizeof(row) : sizeof(row) - 4;
+	if (fwrite(row, 1, row_size, receipt->file) != row_size ||
+	    (unit->pcm_size && fwrite(unit + 1, 1, unit->pcm_size, receipt->file) != unit->pcm_size)) {
 		receipt->failed = true;
 		return;
 	}
@@ -68,7 +78,7 @@ bool vg_mux_receipt_open(struct vg_mux_receipt *receipt, AVFormatContext *output
 		dstr_free(&pending);
 		dstr_free(&final);
 
-		if (receipt->file && fwrite("VGA1", 1, 4, receipt->file) == 4)
+		if (receipt->file && fwrite(receipt->pcm_provenance ? "VGA2" : "VGA1", 1, 4, receipt->file) == 4)
 			return true;
 		fputs("voidglass mux error: open association receipt\n", stderr);
 		return false;
@@ -82,32 +92,72 @@ bool vg_mux_receipt_open(struct vg_mux_receipt *receipt, AVFormatContext *output
 	return false;
 }
 
-bool vg_mux_receipt_attach(struct vg_mux_receipt *receipt, AVPacket *packet, const struct vg_mux_proof *identity)
+static void release_pcm_unit(void *opaque, uint8_t *data)
+{
+	struct vg_mux_receipt *receipt = opaque;
+	struct receipt_unit *unit = (struct receipt_unit *)data;
+	receipt->pending_bytes -= sizeof(*unit) + unit->pcm_size;
+	av_free(data);
+}
+
+bool vg_mux_receipt_attach_pcm(struct vg_mux_receipt *receipt, AVPacket *packet, const struct vg_mux_proof *identity,
+			       const uint8_t *pcm, size_t pcm_size)
 {
 	const uint64_t ordinal = AV_RB64(identity->bytes + 32);
 	uint64_t *last = &receipt->last_ordinal[packet->stream_index];
-	if (ordinal <= *last || packet->opaque_ref)
+	if (ordinal <= *last || packet->opaque_ref || pcm_size > VG_PCM_MAX_SIZE ||
+	    (pcm_size && !pcm) || !!pcm_size != (receipt->pcm_provenance && identity->bytes[48] == 2))
 		return false;
-	packet->opaque_ref = av_buffer_allocz(sizeof(struct receipt_unit));
-	if (!packet->opaque_ref)
-		return false;
+
+	const size_t bytes = sizeof(struct receipt_unit) + pcm_size;
+	if (receipt->pcm_provenance) {
+		if (bytes > VG_RECEIPT_MAX_PENDING - receipt->pending_bytes) {
+			fputs("voidglass mux error: association metadata budget exhausted\n", stderr);
+			return false;
+		}
+		uint8_t *buffer = av_mallocz(bytes);
+		if (!buffer)
+			return false;
+		packet->opaque_ref = av_buffer_create(buffer, bytes, release_pcm_unit, receipt, 0);
+		if (!packet->opaque_ref) {
+			av_free(buffer);
+			return false;
+		}
+		receipt->pending_bytes += bytes;
+	} else {
+		packet->opaque_ref = av_buffer_allocz(bytes);
+		if (!packet->opaque_ref)
+			return false;
+	}
+
 	struct receipt_unit *unit = (struct receipt_unit *)packet->opaque_ref->data;
 	unit->identity = *identity;
+	unit->pcm_size = pcm_size;
+	if (pcm_size)
+		memcpy(unit + 1, pcm, pcm_size);
 	*last = ordinal;
 	++receipt->accepted;
 	return true;
+}
+
+bool vg_mux_receipt_attach(struct vg_mux_receipt *receipt, AVPacket *packet, const struct vg_mux_proof *identity)
+{
+	return vg_mux_receipt_attach_pcm(receipt, packet, identity, NULL, 0);
 }
 
 bool vg_mux_receipt_finish(struct vg_mux_receipt *receipt, bool media_closed)
 {
 	bool published = false;
 	if (receipt->file) {
-		bool complete = media_closed && !receipt->failed && receipt->written == receipt->accepted;
+		bool complete = media_closed && !receipt->failed && !receipt->pending_bytes &&
+				receipt->written == receipt->accepted;
 		if (complete) {
 			uint8_t end[12] = {'E', 'N', 'D', '1'};
+			if (receipt->pcm_provenance)
+				end[3] = '2';
 			AV_WB64(end + 4, receipt->written);
 			complete = fwrite(end, 1, sizeof(end), receipt->file) == sizeof(end) &&
-				   fflush(receipt->file) == 0;
+				   fflush(receipt->file) == 0 && !ferror(receipt->file);
 		}
 		if (fclose(receipt->file) != 0)
 			complete = false;

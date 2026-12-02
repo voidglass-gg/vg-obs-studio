@@ -69,7 +69,8 @@ static void stopped(void *param, calldata_t *event)
 	static_cast<Route *>(param)->stop.store(static_cast<int>(calldata_int(event, "code")));
 }
 
-static void create(Route &r, const fs::path &directory, audio_t *audio, obs_encoder_t *encoder, const char *clock)
+static void create(Route &r, const fs::path &directory, audio_t *audio, obs_encoder_t *encoder, const char *clock,
+		   bool association)
 {
 	auto *settings = obs_data_create();
 	const auto path = directory / (std::string(r.name) + ".mka");
@@ -80,6 +81,7 @@ static void create(Route &r, const fs::path &directory, audio_t *audio, obs_enco
 	obs_data_set_string(settings, "voidglass_proof_epoch", clock);
 	obs_data_set_int(settings, "voidglass_proof_output", r.output_id);
 	obs_data_set_int(settings, "voidglass_proof_generation", r.generation);
+	obs_data_set_bool(settings, "voidglass_mux_association", association);
 	r.output = obs_output_create("voidglass_mka_muxer", r.name, settings, nullptr);
 	obs_data_release(settings);
 	check(r.output != nullptr, "create MKA output");
@@ -107,7 +109,8 @@ static void stop(Route &r)
 int main(int argc, char **argv)
 {
 	try {
-		check(argc == 2, "usage: voidglass-mux-proof-fanout NEW-EVIDENCE-DIRECTORY");
+		const bool association = argc == 3 && std::string(argv[2]) == "association";
+		check(argc == 2 || association, "usage: voidglass-mux-proof-fanout NEW-EVIDENCE-DIRECTORY [association]");
 		const auto directory = fs::absolute(fs::u8path(argv[1]));
 		fs::create_directories(directory);
 		wchar_t exe[32768];
@@ -134,14 +137,14 @@ int main(int argc, char **argv)
 		obs_encoder_set_audio(aac, audio);
 		Route first{"main-g1", 71, 1}, mirror{"mirror-g1", 72, 1}, next{"main-g2", 71, 2}, wrong{"wrong", 73, 1};
 		for (Route *r : {&first, &mirror, &next})
-			create(*r, directory, audio, aac, epoch);
-		create(wrong, directory, audio, aac, "998d524b-6975-4db4-b6bc-4e8dafc498e7");
+			create(*r, directory, audio, aac, epoch, association);
+		create(wrong, directory, audio, aac, "998d524b-6975-4db4-b6bc-4e8dafc498e7", association);
 		check(obs_output_start(first.output), "start first generation");
 		check(obs_output_start(mirror.output), "start duplicated output");
 		const auto priming = obs_encoder_get_priming_samples(aac);
 		check(!obs_output_start(wrong.output), "incorrect epoch was accepted");
 		const std::string rejected = obs_output_get_last_error(wrong.output);
-		check(rejected.find("conflicting session or clock epoch") != std::string::npos, "wrong error for epoch");
+		check(rejected.find("session or clock epoch") != std::string::npos, "wrong error for epoch");
 		std::this_thread::sleep_for(1000ms);
 		stop(first);
 		check(obs_output_start(next.output), "start second generation");

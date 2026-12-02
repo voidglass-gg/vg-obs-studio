@@ -26,6 +26,92 @@
 
 static void encoder_set_video(obs_encoder_t *encoder, video_t *video);
 
+struct obs_pcm_pause_gate {
+	uint64_t pause_ns;
+	uint64_t resume_ns;
+};
+
+struct obs_pcm_provenance_pool {
+	struct obs_pcm_provenance_clock clock;
+	struct obs_pcm_pause_gate pending_resume;
+	uint64_t raw_block;
+	volatile long refs;
+	volatile long in_flight;
+};
+
+struct obs_pcm_packet_snapshot {
+	struct obs_pcm_provenance data;
+	struct obs_pcm_provenance_pool *pool;
+	volatile long refs;
+};
+
+static void release_pcm_provenance_pool(struct obs_pcm_provenance_pool *pool)
+{
+	if (pool && os_atomic_dec_long(&pool->refs) == 0)
+		free(pool);
+}
+
+static void retain_pcm_provenance(const struct obs_pcm_provenance *data)
+{
+	if (data) {
+		struct obs_pcm_packet_snapshot *snapshot = (struct obs_pcm_packet_snapshot *)data;
+		os_atomic_inc_long(&snapshot->refs);
+	}
+}
+
+static void release_pcm_provenance(const struct obs_pcm_provenance *data)
+{
+	if (data) {
+		struct obs_pcm_packet_snapshot *snapshot = (struct obs_pcm_packet_snapshot *)data;
+		if (os_atomic_dec_long(&snapshot->refs) == 0) {
+			struct obs_pcm_provenance_pool *pool = snapshot->pool;
+			free(snapshot);
+			os_atomic_dec_long(&pool->in_flight);
+			release_pcm_provenance_pool(pool);
+		}
+	}
+}
+
+static void snapshot_pcm_provenance(struct obs_encoder *encoder, struct encoder_packet *packet)
+{
+	struct obs_pcm_provenance_pool *pool = encoder->pcm_provenance;
+	packet->pcm_provenance_samples = (uint32_t)encoder->framesize;
+	packet->pcm_provenance_rate = encoder->samplerate;
+	packet->pcm_provenance_status = OBS_PCM_STORAGE_LIMIT;
+
+	/* Copies share this allocation. Even a stalled output cannot retain
+	 * more snapshots than this encoder's budget. */
+	if (os_atomic_inc_long(&pool->in_flight) > OBS_PCM_MAX_IN_FLIGHT) {
+		os_atomic_dec_long(&pool->in_flight);
+		return;
+	}
+	struct obs_pcm_fragment fragments[OBS_PCM_MAX_FRAGMENTS];
+	const uint32_t count =
+		obs_pcm_provenance_split(&pool->clock, packet->audio_encoder_pts, packet->pcm_provenance_samples,
+					 packet->pcm_provenance_rate, packet->timebase_num, packet->timebase_den, fragments);
+	struct obs_pcm_packet_snapshot *snapshot = malloc(sizeof(*snapshot) + count * sizeof(*fragments));
+	if (!snapshot) {
+		os_atomic_dec_long(&pool->in_flight);
+		return;
+	}
+	struct obs_pcm_fragment *retained = (void *)(snapshot + 1);
+	memcpy(retained, fragments, count * sizeof(*fragments));
+	snapshot->data = (struct obs_pcm_provenance){
+		.first = packet->audio_encoder_pts,
+		.samples = packet->pcm_provenance_samples,
+		.rate = packet->pcm_provenance_rate,
+		.timebase_num = packet->timebase_num,
+		.timebase_den = packet->timebase_den,
+		.count = count,
+		.fragments = retained,
+	};
+	snapshot->refs = 1;
+	snapshot->pool = pool;
+	os_atomic_inc_long(&pool->refs);
+	packet->pcm_provenance = &snapshot->data;
+	packet->pcm_provenance_status = 0;
+}
+
 struct obs_encoder_info *find_encoder(const char *id)
 {
 	for (size_t i = 0; i < obs->encoder_types.num; i++) {
@@ -435,6 +521,7 @@ void obs_encoder_destroy(obs_encoder_t *encoder)
 		obs_encoder_set_group(encoder, NULL);
 
 		free_audio_buffers(encoder);
+		release_pcm_provenance_pool(encoder->pcm_provenance);
 
 		if (encoder->context.data)
 			encoder->info.destroy(encoder->context.data);
@@ -768,6 +855,10 @@ static inline void obs_encoder_start_internal(obs_encoder_t *encoder, encoded_ca
 
 		encoder->cur_pts = 0;
 		memset(&encoder->pcm_clock, 0, sizeof(encoder->pcm_clock));
+		if (encoder->pcm_provenance) {
+			memset(&encoder->pcm_provenance->clock, 0, sizeof(encoder->pcm_provenance->clock));
+			encoder->pcm_provenance->pending_resume = (struct obs_pcm_pause_gate){0};
+		}
 		add_connection(encoder);
 	}
 }
@@ -1363,6 +1454,26 @@ bool obs_encoder_bind_mux_proof(obs_encoder_t *encoder, const uint8_t session[16
 	return obs_encoder_bind_mux_identity(encoder, session, epoch, true);
 }
 
+bool obs_encoder_enable_pcm_provenance(obs_encoder_t *encoder)
+{
+	if (!encoder || encoder->info.type != OBS_ENCODER_AUDIO || !encoder->info.codec ||
+	    strcmp(encoder->info.codec, "aac") != 0 || !os_atomic_load_bool(&encoder->mux_proof_enabled))
+		return false;
+
+	pthread_mutex_lock(&encoder->init_mutex);
+	if (!encoder->pcm_provenance) {
+		struct obs_pcm_provenance_pool *pool = calloc(1, sizeof(*pool));
+		if (pool) {
+			pool->refs = 1;
+			encoder->pcm_provenance = pool;
+			os_atomic_set_bool(&encoder->pcm_provenance_enabled, true);
+		}
+	}
+	const bool enabled = encoder->pcm_provenance != NULL;
+	pthread_mutex_unlock(&encoder->init_mutex);
+	return enabled;
+}
+
 void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt)
 {
 	if (!success) {
@@ -1398,6 +1509,8 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 				pkt->proof_status = (pkt->timebase_num != 1 || (uint32_t)pkt->timebase_den != encoder->samplerate)
 					? OBS_PROOF_PCM_TIMEBASE
 					: obs_pcm_prove(&encoder->pcm_clock, pkt->pts, encoder->samplerate, &pkt->proof_native_ns);
+			if (os_atomic_load_bool(&encoder->pcm_provenance_enabled))
+				snapshot_pcm_provenance(encoder, pkt);
 		}
 
 		pthread_mutex_lock(&encoder->pause.mutex);
@@ -1458,6 +1571,8 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 		}
 
 		pthread_mutex_unlock(&encoder->callbacks_mutex);
+		release_pcm_provenance(pkt->pcm_provenance);
+		pkt->pcm_provenance = NULL;
 
 		// Count number of video frames successfully encoded
 		if (pkt->type == OBS_ENCODER_VIDEO)
@@ -1610,6 +1725,8 @@ static void clear_audio(struct obs_encoder *encoder)
 {
 	for (size_t i = 0; i < encoder->planes; i++)
 		deque_free(&encoder->audio_input_buffer[i]);
+	if (os_atomic_load_bool(&encoder->pcm_provenance_enabled))
+		memset(&encoder->pcm_provenance->clock, 0, sizeof(encoder->pcm_provenance->clock));
 }
 
 static inline void push_back_audio(struct obs_encoder *encoder, struct audio_data *data, size_t size,
@@ -1646,6 +1763,10 @@ static void start_from_buffer(struct obs_encoder *encoder, uint64_t v_start_ts)
 	if (encoder->first_raw_ts < v_start_ts)
 		offset_size = calc_offset_size(encoder, v_start_ts, encoder->first_raw_ts);
 
+	if (os_atomic_load_bool(&encoder->pcm_provenance_enabled)) {
+		const size_t dropped = offset_size < size ? offset_size : size;
+		obs_pcm_provenance_drop_prefix(&encoder->pcm_provenance->clock, dropped / encoder->blocksize);
+	}
 	push_back_audio(encoder, &audio, size, offset_size);
 
 	for (size_t i = 0; i < MAX_AV_PLANES; i++)
@@ -1653,7 +1774,8 @@ static void start_from_buffer(struct obs_encoder *encoder, uint64_t v_start_ts)
 }
 
 static const char *buffer_audio_name = "buffer_audio";
-static bool buffer_audio(struct obs_encoder *encoder, struct audio_data *data, const struct audio_data *raw)
+static bool buffer_audio(struct obs_encoder *encoder, struct audio_data *data, const struct audio_data *raw,
+			 struct obs_pcm_provenance_pool *provenance, struct obs_pcm_pause_gate gate)
 {
 	profile_start(buffer_audio_name);
 
@@ -1703,7 +1825,7 @@ static bool buffer_audio(struct obs_encoder *encoder, struct audio_data *data, c
 	}
 
 fail:
-	if (success && offset_size < size && encoder->blocksize && raw->data[0] && raw->timestamp) {
+	if ((provenance || (success && raw->timestamp)) && offset_size < size && encoder->blocksize && raw->data[0]) {
 		/* The pause code can move the first retained sample inside the
 		 * original mixer block. Pairing to video can trim it further. */
 		size_t skip_bytes = (size_t)(data->data[0] - raw->data[0]) + offset_size;
@@ -1712,16 +1834,38 @@ fail:
 		uint32_t kept = (uint32_t)((size - offset_size) / encoder->blocksize);
 		if (!(skip_bytes % encoder->blocksize) && skip < raw->frames && kept <= raw->frames - skip &&
 		    encoder->cur_pts >= 0 && queued <= (uint64_t)(INT64_MAX - encoder->cur_pts)) {
-			uint64_t timestamp = obs_pcm_sample_time(raw->timestamp, (uint32_t)skip, encoder->samplerate);
 			const int64_t first = encoder->cur_pts + (int64_t)queued;
-			obs_pcm_observe(&encoder->pcm_clock, first, kept, timestamp);
-			if (os_atomic_load_bool(&encoder->mux_proof_diagnostics)) {
-				/* Keep the actual sample extents: a single AAC access unit can
-				 * include portions of two mixer blocks separated by a pause. */
-				blog(LOG_INFO, "[VGQ1.pcm] encoder=%p first=%" PRId64 " count=%u raw_ns=%" PRIu64
-				     " raw_count=%u skip=%u rate=%u first_ns=%" PRIu64,
-				     (void *)encoder, first, kept, raw->timestamp, raw->frames, (unsigned)skip,
-				     encoder->samplerate, timestamp);
+			if (provenance && kept && first <= INT64_MAX - kept) {
+				if (provenance->pending_resume.resume_ns && !gate.pause_ns)
+					gate = provenance->pending_resume;
+				const struct obs_pcm_source_span span = {
+					.first = first,
+					.block = provenance->raw_block,
+					.raw_ns = raw->timestamp,
+					.pause_ns = gate.pause_ns,
+					.resume_ns = gate.resume_ns,
+					.raw_frames = raw->frames,
+					.retained_offset = (uint32_t)skip,
+					.frames = kept,
+				};
+				obs_pcm_provenance_observe(&provenance->clock, &span);
+				/* A retained interval consumes the gate even if its raw
+				 * origin is absent. Later PCM did not receive this cut. */
+				if (gate.resume_ns)
+					provenance->pending_resume = (struct obs_pcm_pause_gate){0};
+			}
+			if (success && raw->timestamp) {
+				uint64_t timestamp =
+					obs_pcm_sample_time(raw->timestamp, (uint32_t)skip, encoder->samplerate);
+				obs_pcm_observe(&encoder->pcm_clock, first, kept, timestamp);
+				if (os_atomic_load_bool(&encoder->mux_proof_diagnostics)) {
+					/* One AAC unit can use parts of two mixer blocks
+					 * separated by a pause. Log both actual extents. */
+					blog(LOG_INFO, "[VGQ1.pcm] encoder=%p first=%" PRId64 " count=%u raw_ns=%" PRIu64
+					     " raw_count=%u skip=%u rate=%u first_ns=%" PRIu64,
+					     (void *)encoder, first, kept, raw->timestamp, raw->frames, (unsigned)skip,
+					     encoder->samplerate, timestamp);
+				}
 			}
 		}
 	}
@@ -1781,7 +1925,8 @@ static void unpause_audio(struct pause_data *pause, struct audio_data *data, siz
 	pause->ts_end = 0;
 }
 
-static inline bool audio_pause_check_internal(struct pause_data *pause, struct audio_data *data, size_t sample_rate)
+static inline bool audio_pause_check_internal(struct pause_data *pause, struct audio_data *data, size_t sample_rate,
+					      struct obs_pcm_pause_gate *gate)
 {
 	uint64_t end_ts;
 
@@ -1793,12 +1938,18 @@ static inline bool audio_pause_check_internal(struct pause_data *pause, struct a
 
 	if (pause->ts_start >= data->timestamp) {
 		if (pause->ts_start <= end_ts) {
+			if (gate)
+				gate->pause_ns = pause->ts_start;
 			pause_audio(pause, data, sample_rate);
 			return !data->frames;
 		}
 
 	} else {
 		if (pause->ts_end >= data->timestamp && pause->ts_end <= end_ts) {
+			if (gate) {
+				gate->pause_ns = pause->ts_start;
+				gate->resume_ns = pause->ts_end;
+			}
 			unpause_audio(pause, data, sample_rate);
 			return !data->frames;
 		}
@@ -1809,16 +1960,22 @@ static inline bool audio_pause_check_internal(struct pause_data *pause, struct a
 	return false;
 }
 
-bool audio_pause_check(struct pause_data *pause, struct audio_data *data, size_t sample_rate)
+static bool audio_pause_check_observed(struct pause_data *pause, struct audio_data *data, size_t sample_rate,
+				      struct obs_pcm_pause_gate *gate)
 {
 	bool ignore_audio;
 
 	pthread_mutex_lock(&pause->mutex);
-	ignore_audio = audio_pause_check_internal(pause, data, sample_rate);
+	ignore_audio = audio_pause_check_internal(pause, data, sample_rate, gate);
 	data->timestamp -= pause->ts_offset;
 	pthread_mutex_unlock(&pause->mutex);
 
 	return ignore_audio;
+}
+
+bool audio_pause_check(struct pause_data *pause, struct audio_data *data, size_t sample_rate)
+{
+	return audio_pause_check_observed(pause, data, sample_rate, NULL);
 }
 
 static const char *receive_audio_name = "receive_audio";
@@ -1828,6 +1985,9 @@ static void receive_audio(void *param, size_t mix_idx, struct audio_data *in)
 
 	struct obs_encoder *encoder = param;
 	struct audio_data audio = *in;
+	struct obs_pcm_provenance_pool *provenance =
+		os_atomic_load_bool(&encoder->pcm_provenance_enabled) ? encoder->pcm_provenance : NULL;
+	struct obs_pcm_pause_gate gate = {0};
 
 	if (!encoder->first_received) {
 		encoder->first_raw_ts = audio.timestamp;
@@ -1835,10 +1995,19 @@ static void receive_audio(void *param, size_t mix_idx, struct audio_data *in)
 		clear_audio(encoder);
 	}
 
-	if (audio_pause_check(&encoder->pause, &audio, encoder->samplerate))
+	const bool ignore = audio_pause_check_observed(&encoder->pause, &audio, encoder->samplerate,
+						      provenance ? &gate : NULL);
+	if (provenance) {
+		provenance->raw_block++;
+		/* A cut at the end of a block can retain zero samples. Keep
+		 * the actual gate until the next observation is retained. */
+		if (gate.resume_ns)
+			provenance->pending_resume = gate;
+	}
+	if (ignore)
 		goto end;
 
-	if (!buffer_audio(encoder, &audio, in))
+	if (!buffer_audio(encoder, &audio, in, provenance, gate))
 		goto end;
 
 	while (encoder->audio_input_buffer[0].size >= encoder->framesize_bytes) {
@@ -1878,6 +2047,7 @@ void obs_encoder_packet_create_instance(struct encoder_packet *dst, const struct
 	long *p_refs;
 
 	*dst = *src;
+	retain_pcm_provenance(dst->pcm_provenance);
 	p_refs = bmalloc(src->size + sizeof(long));
 	dst->data = (void *)(p_refs + 1);
 	*p_refs = 1;
@@ -1895,6 +2065,7 @@ void obs_encoder_packet_ref(struct encoder_packet *dst, struct encoder_packet *s
 	}
 
 	*dst = *src;
+	retain_pcm_provenance(dst->pcm_provenance);
 }
 
 void obs_encoder_packet_release(struct encoder_packet *pkt)
@@ -1902,6 +2073,7 @@ void obs_encoder_packet_release(struct encoder_packet *pkt)
 	if (!pkt)
 		return;
 
+	release_pcm_provenance(pkt->pcm_provenance);
 	if (pkt->data) {
 		long *p_refs = ((long *)pkt->data) - 1;
 		if (os_atomic_dec_long(p_refs) == 0)
