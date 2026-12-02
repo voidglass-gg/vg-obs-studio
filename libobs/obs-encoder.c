@@ -1702,7 +1702,16 @@ fail:
 		if (!(skip_bytes % encoder->blocksize) && skip < raw->frames && kept <= raw->frames - skip &&
 		    encoder->cur_pts >= 0 && queued <= (uint64_t)(INT64_MAX - encoder->cur_pts)) {
 			uint64_t timestamp = obs_pcm_sample_time(raw->timestamp, (uint32_t)skip, encoder->samplerate);
-			obs_pcm_observe(&encoder->pcm_clock, encoder->cur_pts + (int64_t)queued, kept, timestamp);
+			const int64_t first = encoder->cur_pts + (int64_t)queued;
+			obs_pcm_observe(&encoder->pcm_clock, first, kept, timestamp);
+			if (os_atomic_load_bool(&encoder->mux_proof_enabled)) {
+				/* Keep the actual sample extents: a single AAC access unit can
+				 * include portions of two mixer blocks separated by a pause. */
+				blog(LOG_INFO, "[VGQ1.pcm] encoder=%p first=%" PRId64 " count=%u raw_ns=%" PRIu64
+				     " raw_count=%u skip=%u rate=%u first_ns=%" PRIu64,
+				     (void *)encoder, first, kept, raw->timestamp, raw->frames, (unsigned)skip,
+				     encoder->samplerate, timestamp);
+			}
 		}
 	}
 	push_back_audio(encoder, data, size, offset_size);
