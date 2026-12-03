@@ -2461,6 +2461,12 @@ EXPORT bool obs_encoder_bind_mux_identity(obs_encoder_t *encoder, const uint8_t 
 					  bool diagnostics);
 /* Capture bounded PCM source fragments for a bound AAC encoder. */
 EXPORT bool obs_encoder_enable_pcm_provenance(obs_encoder_t *encoder);
+struct vg_temporal_control;
+EXPORT bool obs_encoder_subscribe_temporal(obs_encoder_t *encoder, uint64_t *cursor);
+EXPORT void obs_encoder_unsubscribe_temporal(obs_encoder_t *encoder);
+/* Nonblocking snapshot. False means contention, not a drained cursor. */
+EXPORT bool obs_encoder_read_temporal(obs_encoder_t *encoder, uint64_t *cursor, struct vg_temporal_control *rows,
+				      size_t capacity, size_t *count);
 /** Enable the original qualification witnesses for this encoder. */
 EXPORT bool obs_encoder_bind_mux_proof(obs_encoder_t *encoder, const uint8_t session[16], const uint8_t epoch[16]);
 EXPORT void obs_encoder_packet_release(struct encoder_packet *packet);

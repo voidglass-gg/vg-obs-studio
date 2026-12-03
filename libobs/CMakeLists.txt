@@ -311,6 +311,7 @@ set(
   obs-data.h
   obs-defs.h
   obs-encoder.h
+  obs-temporal-control.h
   obs-hotkey.h
   obs-hotkeys.h
   obs-interaction.h

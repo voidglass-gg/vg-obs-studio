@@ -75,6 +75,8 @@ target_link_libraries(
 
 if(OS_WINDOWS)
   if(ENABLE_UNIT_TESTS)
+    add_executable(voidglass-temporal-controls temporal-controls-test.c)
+    target_include_directories(voidglass-temporal-controls PRIVATE "${CMAKE_SOURCE_DIR}/libobs")
     add_executable(voidglass-mux-proof-pcm mux-proof-pcm-test.c)
     target_include_directories(voidglass-mux-proof-pcm PRIVATE "${CMAKE_SOURCE_DIR}/libobs")
     add_executable(voidglass-mux-proof-fanout mux-proof-fanout-test.cpp)

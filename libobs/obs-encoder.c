@@ -17,7 +17,9 @@
 
 #include "obs.h"
 #include "obs-internal.h"
+#include "obs-temporal-history.h"
 #include "util/util_uint64.h"
+#include <limits.h>
 
 #define encoder_active(encoder) os_atomic_load_bool(&encoder->active)
 #define set_encoder_active(encoder, val) os_atomic_set_bool(&encoder->active, val)
@@ -522,6 +524,7 @@ void obs_encoder_destroy(obs_encoder_t *encoder)
 
 		free_audio_buffers(encoder);
 		release_pcm_provenance_pool(encoder->pcm_provenance);
+		free(encoder->pause.temporal);
 
 		if (encoder->context.data)
 			encoder->info.destroy(encoder->context.data);
@@ -824,6 +827,14 @@ static inline size_t get_callback_idx(const struct obs_encoder *encoder, encoded
 void pause_reset(struct pause_data *pause)
 {
 	pthread_mutex_lock(&pause->mutex);
+	if (pause->temporal) {
+		if (pause->temporal->last_input_ns) {
+			obs_temporal_push(pause->temporal, VG_CONTROL_BREAK, 0, 0, 0);
+			os_atomic_set_long(&pause->temporal_published, -1);
+		}
+		pause->temporal->last_input_ns = pause->temporal->applied_pause = 0;
+		pause->temporal->awaiting_input = true;
+	}
 	pause->last_video_ts = 0;
 	pause->ts_start = 0;
 	pause->ts_end = 0;
@@ -1454,6 +1465,67 @@ bool obs_encoder_bind_mux_proof(obs_encoder_t *encoder, const uint8_t session[16
 	return obs_encoder_bind_mux_identity(encoder, session, epoch, true);
 }
 
+bool obs_encoder_subscribe_temporal(obs_encoder_t *encoder, uint64_t *cursor)
+{
+	if (!encoder || !cursor)
+		return false;
+	struct pause_data *p = &encoder->pause;
+	pthread_mutex_lock(&p->mutex);
+	if (!p->temporal)
+		p->temporal = calloc(1, sizeof(*p->temporal));
+	bool ok = p->temporal != NULL;
+	if (ok) {
+		p->temporal_users++;
+		*cursor = p->temporal->sequence;
+		p->temporal->awaiting_input = true;
+	}
+	pthread_mutex_unlock(&p->mutex);
+	return ok;
+}
+
+void obs_encoder_unsubscribe_temporal(obs_encoder_t *encoder)
+{
+	if (!encoder)
+		return;
+	struct pause_data *p = &encoder->pause;
+	pthread_mutex_lock(&p->mutex);
+	if (p->temporal_users && !--p->temporal_users) {
+		free(p->temporal);
+		p->temporal = NULL;
+		os_atomic_set_long(&p->temporal_published, 0);
+	}
+	pthread_mutex_unlock(&p->mutex);
+}
+
+bool obs_encoder_read_temporal(obs_encoder_t *encoder, uint64_t *cursor, struct vg_temporal_control *rows,
+			       size_t capacity, size_t *count)
+{
+	if (!count)
+		return false;
+	*count = 0;
+	if (!encoder || !cursor || !rows || !capacity)
+		return false;
+	struct pause_data *p = &encoder->pause;
+	if (*cursor <= LONG_MAX && (long)*cursor == os_atomic_load_long(&p->temporal_published))
+		return true;
+	if (pthread_mutex_trylock(&p->mutex))
+		return false;
+	bool ok = p->temporal && *cursor <= p->temporal->sequence;
+	if (ok)
+		*count = obs_temporal_copy(p->temporal, cursor, rows, capacity);
+	pthread_mutex_unlock(&p->mutex);
+	return ok;
+}
+
+static inline void temporal_input(struct pause_data *p, uint64_t ns, uint64_t pause, uint64_t resume)
+{
+	struct obs_temporal_history *h = p->temporal;
+	uint64_t previous = h->sequence;
+	obs_temporal_input(h, ns, pause, resume);
+	if (h->sequence != previous)
+		os_atomic_set_long(&p->temporal_published, h->sequence <= LONG_MAX ? (long)h->sequence : -1);
+}
+
 bool obs_encoder_enable_pcm_provenance(obs_encoder_t *encoder)
 {
 	if (!encoder || encoder->info.type != OBS_ENCODER_AUDIO || !encoder->info.codec ||
@@ -1659,7 +1731,12 @@ bool video_pause_check(struct pause_data *pause, uint64_t timestamp)
 	bool ignore_frame;
 
 	pthread_mutex_lock(&pause->mutex);
+	uint64_t opening = pause->ts_start;
+	uint64_t closing = pause->ts_end;
 	ignore_frame = video_pause_check_internal(pause, timestamp);
+	if (pause->temporal)
+		temporal_input(pause, timestamp, ignore_frame || (opening && closing == timestamp) ? opening : 0,
+			       opening && closing == timestamp ? closing : 0);
 	pthread_mutex_unlock(&pause->mutex);
 
 	return ignore_frame;
@@ -1966,7 +2043,13 @@ static bool audio_pause_check_observed(struct pause_data *pause, struct audio_da
 	bool ignore_audio;
 
 	pthread_mutex_lock(&pause->mutex);
+	uint64_t raw = data->timestamp;
+	struct obs_pcm_pause_gate local_gate = {0};
+	if (pause->temporal && !gate)
+		gate = &local_gate;
 	ignore_audio = audio_pause_check_internal(pause, data, sample_rate, gate);
+	if (pause->temporal)
+		temporal_input(pause, raw, gate->pause_ns, gate->resume_ns);
 	data->timestamp -= pause->ts_offset;
 	pthread_mutex_unlock(&pause->mutex);
 

@@ -1189,6 +1189,9 @@ struct caption_track_data {
 
 struct pause_data {
 	pthread_mutex_t mutex;
+	struct obs_temporal_history *temporal;
+	unsigned temporal_users;
+	volatile long temporal_published;
 	uint64_t last_video_ts;
 	uint64_t ts_start;
 	uint64_t ts_end;

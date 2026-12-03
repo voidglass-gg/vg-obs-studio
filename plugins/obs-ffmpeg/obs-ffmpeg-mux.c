@@ -16,6 +16,7 @@
 ******************************************************************************/
 #include "ffmpeg-mux/ffmpeg-mux.h"
 #include "ffmpeg-mux/mux-pcm.h"
+#include "ffmpeg-mux/mux-temporal-control.h"
 #include "obs-ffmpeg-mux.h"
 #include "obs-ffmpeg-formats.h"
 
@@ -192,6 +193,13 @@ static void ffmpeg_mux_destroy(void *data)
 	deque_free(&stream->packets);
 
 #ifdef _WIN32
+	for (size_t i = 0; i < 1 + MAX_AUDIO_MIXES; i++) {
+		obs_encoder_t *encoder = stream->temporal_tracks[i].encoder;
+		if (encoder) {
+			obs_encoder_unsubscribe_temporal(encoder);
+			obs_encoder_release(encoder);
+		}
+	}
 	if (stream->file_opened_event) {
 		if (stream->pipe)
 			voidglass_finish_helper(stream);
@@ -280,6 +288,13 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 		}
 		stream->mux_identity_enabled = true;
 		stream->association_receipt = obs_data_get_bool(settings, "voidglass_mux_association");
+		long long frequency = obs_data_get_int(settings, "voidglass_temporal_frequency");
+		if (stream->association_receipt && frequency > 0 && obs_data_get_bool(settings, "voidglass_temporal_index"))
+			stream->temporal_frequency = (uint64_t)frequency;
+		stream->temporal_only = obs_data_get_bool(settings, "voidglass_temporal_only");
+		char measure[2] = {0};
+		stream->measure_temporal = stream->temporal_frequency &&
+			GetEnvironmentVariableA("VOIDGLASS_TEMPORAL_MEASURE", measure, sizeof(measure)) == 1 && measure[0] == '1';
 		stream->proof_diagnostics = !stream->association_receipt ||
 					    obs_data_get_bool(settings, "voidglass_proof_diagnostics");
 		stream->proof_output = (uint32_t)id;
@@ -532,6 +547,11 @@ static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **
 		os_process_args_add_arg(*args, "--vg-association-v2");
 		if (stream->proof_diagnostics)
 			os_process_args_add_arg(*args, "--vg-proof-diagnostics");
+		if (stream->temporal_frequency) {
+			os_process_args_add_arg(*args, stream->temporal_only && !stream->proof_diagnostics ?
+						      "--vg-temporal-only" : "--vg-temporal");
+			os_process_args_add_argf(*args, "%" PRIu64, stream->temporal_frequency);
+		}
 	} else if (stream->mux_identity_enabled) {
 		os_process_args_add_arg(*args, "--vg-proof");
 	}
@@ -644,6 +664,110 @@ static inline void update_encoder_settings(struct ffmpeg_muxer *stream, const ch
 		obs_data_release(settings);
 	}
 }
+
+#ifdef _WIN32
+static void subscribe_temporal(struct temporal_cursor *track, obs_encoder_t *encoder)
+{
+	if (!encoder)
+		return;
+	track->declared = true;
+	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
+	if (ref && obs_encoder_subscribe_temporal(ref, &track->cursor))
+		track->encoder = ref;
+	else
+		obs_encoder_release(ref);
+}
+
+struct temporal_pipe_record {
+	struct ffm_packet_info header;
+	struct vg_temporal_control control;
+};
+_Static_assert(sizeof(struct vg_temporal_control) == 40, "temporal pipe ABI");
+_Static_assert(sizeof(struct temporal_pipe_record) == sizeof(struct ffm_packet_info) + 40, "temporal framing");
+
+static size_t temporal_records(struct ffmpeg_muxer *stream, unsigned number, bool final,
+			       struct temporal_pipe_record *records)
+{
+	if (!number || number > 1 + MAX_AUDIO_MIXES)
+		return 0;
+	struct temporal_cursor *route = &stream->temporal_tracks[number - 1];
+	if (!route->declared)
+		return 0;
+	struct vg_temporal_control rows[OBS_TEMPORAL_CAPACITY + 4];
+	size_t count = 0;
+	if (route->encoder) {
+		bool read = obs_encoder_read_temporal(route->encoder, &route->cursor, rows, OBS_TEMPORAL_CAPACITY + 1,
+						      &count);
+		stream->temporal_busy += !read;
+		if (!read && final)
+			rows[count++] = (struct vg_temporal_control){.kind = VG_CONTROL_LOST};
+	} else if (!route->unavailable) {
+		rows[count++] = (struct vg_temporal_control){.kind = VG_CONTROL_LOST};
+		route->unavailable = true;
+	}
+	if (final) {
+		if (!route->begun && !count)
+			rows[count++] = (struct vg_temporal_control){.kind = VG_CONTROL_UNAVAILABLE};
+		/* Normalized QPC when this output closed delivery. It is not the
+		 * source timestamp of the last retained frame or sample. */
+		rows[count++] = (struct vg_temporal_control){.kind = VG_CONTROL_END, .native_ns = os_gettime_ns()};
+	}
+	if (!count)
+		return 0;
+	size_t used = 0;
+	for (size_t i = 0; i < count; ++i) {
+		struct vg_temporal_control row = rows[i];
+		if (row.kind == VG_CONTROL_BEGIN) {
+			if (route->begun)
+				continue; /* A second output subscribed to this encoder. */
+			route->begun = true;
+		}
+		row.track = number;
+		row.seq = ++route->emitted;
+		records[used++] = (struct temporal_pipe_record){
+			.header = {.size = sizeof(row), .index = number, .type = FFM_PACKET_TEMPORAL_CONTROL}, .control = row};
+	}
+	return used;
+}
+
+/* Prefix an existing packet header with any native changes. On the live path
+ * this uses exactly the same number of media pipe writes as association v2.
+ * The helper never waits for the auxiliary builder before reading that pipe. */
+static bool send_temporal(struct ffmpeg_muxer *stream, unsigned number, const struct ffm_packet_info *following)
+{
+	struct temporal_pipe_record records[OBS_TEMPORAL_CAPACITY + 5];
+	LARGE_INTEGER before, after;
+	if (stream->measure_temporal)
+		QueryPerformanceCounter(&before);
+	size_t count = temporal_records(stream, number, !following, records);
+	size_t bytes = count * sizeof(*records);
+	stream->temporal_bytes += bytes;
+	stream->temporal_reads++;
+	const uint8_t *wire = (const uint8_t *)records;
+	if (following) {
+		if (count)
+			memcpy(records + count, following, sizeof(*following));
+		else
+			wire = (const uint8_t *)following;
+		bytes += sizeof(*following);
+	}
+	if (stream->measure_temporal) {
+		QueryPerformanceCounter(&after);
+		stream->temporal_copy_ticks += after.QuadPart - before.QuadPart;
+		before = after;
+	}
+	bool ok = !bytes || os_process_pipe_write(stream->pipe, wire, bytes) == bytes;
+	if (stream->measure_temporal && count) {
+		QueryPerformanceCounter(&after);
+		uint64_t ticks = after.QuadPart - before.QuadPart;
+		stream->temporal_pipe_calls++;
+		stream->temporal_pipe_ticks += ticks;
+		if (ticks > stream->temporal_pipe_max)
+			stream->temporal_pipe_max = ticks;
+	}
+	return ok;
+}
+#endif
 
 static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_data_t *settings)
 {
@@ -765,6 +889,13 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 	stream->total_bytes = 0;
 #ifdef _WIN32
 	stream->association_packets = 0;
+	if (stream->temporal_frequency) {
+		if (!stream->audio_only)
+			subscribe_temporal(&stream->temporal_tracks[0], obs_output_get_video_encoder(stream->output));
+		for (size_t i = 0; i < MAX_AUDIO_MIXES; ++i)
+			subscribe_temporal(&stream->temporal_tracks[i + !stream->audio_only],
+					   obs_output_get_audio_encoder(stream->output, i));
+	}
 #endif
 	obs_output_begin_data_capture(stream->output, 0);
 
@@ -837,6 +968,22 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 #ifdef _WIN32
 		if (stream->file_opened_event) {
 			if (stream->association_receipt && !code && stream->sent_headers) {
+				if (stream->temporal_frequency) {
+					for (unsigned track = 1; track <= 1 + MAX_AUDIO_MIXES; ++track) {
+						if (!send_temporal(stream, track, NULL)) {
+							code = OBS_OUTPUT_ENCODE_ERROR;
+							break;
+						}
+					}
+					if (stream->measure_temporal)
+						info("[VGCTRL.transport] output=%u generation=%u hz=%" PRIu64 " reads=%" PRIu64
+						     " busy=%" PRIu64 " bytes=%" PRIu64 " copy_ticks=%" PRIu64
+						     " control_writes=%" PRIu64 " pipe_ticks=%" PRIu64 " pipe_max_ticks=%" PRIu64,
+						     stream->proof_output, stream->proof_generation, stream->temporal_frequency,
+						     stream->temporal_reads, stream->temporal_busy, stream->temporal_bytes,
+						     stream->temporal_copy_ticks, stream->temporal_pipe_calls, stream->temporal_pipe_ticks,
+						     stream->temporal_pipe_max);
+				}
 				const struct ffm_packet_info end = {
 					.pts = (int64_t)stream->association_packets,
 					.type = FFM_PACKET_ASSOCIATION_END,
@@ -1118,7 +1265,12 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 		}
 	}
 
-	ret = os_process_pipe_write(stream->pipe, (const uint8_t *)&info, sizeof(info));
+#ifdef _WIN32
+	if (tagged && stream->temporal_frequency)
+		ret = send_temporal(stream, AV_RB32(proof.bytes + 28), &info) ? sizeof(info) : 0;
+	else
+#endif
+		ret = os_process_pipe_write(stream->pipe, (const uint8_t *)&info, sizeof(info));
 	if (ret != sizeof(info)) {
 		warn("os_process_pipe_write for info structure failed");
 		signal_failure(stream);

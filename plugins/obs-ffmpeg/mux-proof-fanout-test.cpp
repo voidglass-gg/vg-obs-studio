@@ -70,7 +70,7 @@ static void stopped(void *param, calldata_t *event)
 }
 
 static void create(Route &r, const fs::path &directory, audio_t *audio, obs_encoder_t *encoder, const char *clock,
-		   bool association)
+		   bool association, long long frequency)
 {
 	auto *settings = obs_data_create();
 	const auto path = directory / (std::string(r.name) + ".mka");
@@ -82,6 +82,10 @@ static void create(Route &r, const fs::path &directory, audio_t *audio, obs_enco
 	obs_data_set_int(settings, "voidglass_proof_output", r.output_id);
 	obs_data_set_int(settings, "voidglass_proof_generation", r.generation);
 	obs_data_set_bool(settings, "voidglass_mux_association", association);
+	if (frequency > 0) {
+		obs_data_set_bool(settings, "voidglass_temporal_index", true);
+		obs_data_set_int(settings, "voidglass_temporal_frequency", frequency);
+	}
 	r.output = obs_output_create("voidglass_mka_muxer", r.name, settings, nullptr);
 	obs_data_release(settings);
 	check(r.output != nullptr, "create MKA output");
@@ -109,8 +113,12 @@ static void stop(Route &r)
 int main(int argc, char **argv)
 {
 	try {
-		const bool association = argc == 3 && std::string(argv[2]) == "association";
-		check(argc == 2 || association, "usage: voidglass-mux-proof-fanout NEW-EVIDENCE-DIRECTORY [association]");
+		const bool temporal = argc == 3 && std::string(argv[2]) == "temporal";
+		const bool association = temporal || (argc == 3 && std::string(argv[2]) == "association");
+		check(argc == 2 || association, "usage: voidglass-mux-proof-fanout NEW-EVIDENCE-DIRECTORY [association|temporal]");
+		LARGE_INTEGER frequency{};
+		if (temporal)
+			check(QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0, "QPC frequency unavailable");
 		const auto directory = fs::absolute(fs::u8path(argv[1]));
 		fs::create_directories(directory);
 		wchar_t exe[32768];
@@ -137,8 +145,8 @@ int main(int argc, char **argv)
 		obs_encoder_set_audio(aac, audio);
 		Route first{"main-g1", 71, 1}, mirror{"mirror-g1", 72, 1}, next{"main-g2", 71, 2}, wrong{"wrong", 73, 1};
 		for (Route *r : {&first, &mirror, &next})
-			create(*r, directory, audio, aac, epoch, association);
-		create(wrong, directory, audio, aac, "998d524b-6975-4db4-b6bc-4e8dafc498e7", association);
+			create(*r, directory, audio, aac, epoch, association, frequency.QuadPart);
+		create(wrong, directory, audio, aac, "998d524b-6975-4db4-b6bc-4e8dafc498e7", association, frequency.QuadPart);
 		check(obs_output_start(first.output), "start first generation");
 		check(obs_output_start(mirror.output), "start duplicated output");
 		const auto priming = obs_encoder_get_priming_samples(aac);
@@ -176,6 +184,8 @@ int main(int argc, char **argv)
 			check(bytes.good(), "write accepted AAC payload");
 		}
 		std::ofstream terminal(directory / "terminal.txt");
+		if (temporal)
+			terminal << "frequency_hz=" << frequency.QuadPart << '\n';
 		terminal << "session=" << session << "\nepoch=" << epoch << "\npriming=" << priming
 			 << "\nmain-g1=" << first.stop << "\nmirror-g1=" << mirror.stop << "\nmain-g2=" << next.stop
 			 << "\nwrong_epoch=" << rejected << '\n';
