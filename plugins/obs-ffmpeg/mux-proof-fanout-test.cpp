@@ -70,7 +70,7 @@ static void stopped(void *param, calldata_t *event)
 }
 
 static void create(Route &r, const fs::path &directory, audio_t *audio, obs_encoder_t *encoder, const char *clock,
-		   bool association, long long frequency)
+		   bool association, long long frequency, bool optional = false)
 {
 	auto *settings = obs_data_create();
 	const auto path = directory / (std::string(r.name) + ".mka");
@@ -85,6 +85,7 @@ static void create(Route &r, const fs::path &directory, audio_t *audio, obs_enco
 	if (frequency > 0) {
 		obs_data_set_bool(settings, "voidglass_temporal_index", true);
 		obs_data_set_int(settings, "voidglass_temporal_frequency", frequency);
+		obs_data_set_bool(settings, "voidglass_temporal_only", optional);
 	}
 	r.output = obs_output_create("voidglass_mka_muxer", r.name, settings, nullptr);
 	obs_data_release(settings);
@@ -113,9 +114,10 @@ static void stop(Route &r)
 int main(int argc, char **argv)
 {
 	try {
-		const bool temporal = argc == 3 && std::string(argv[2]) == "temporal";
+		const bool fallback = argc == 3 && std::string(argv[2]) == "temporal-fallback";
+		const bool temporal = fallback || (argc == 3 && std::string(argv[2]) == "temporal");
 		const bool association = temporal || (argc == 3 && std::string(argv[2]) == "association");
-		check(argc == 2 || association, "usage: voidglass-mux-proof-fanout NEW-EVIDENCE-DIRECTORY [association|temporal]");
+		check(argc == 2 || association, "usage: voidglass-mux-proof-fanout NEW-EVIDENCE-DIRECTORY [association|temporal|temporal-fallback]");
 		LARGE_INTEGER frequency{};
 		if (temporal)
 			check(QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0, "QPC frequency unavailable");
@@ -153,7 +155,20 @@ int main(int argc, char **argv)
 		check(!obs_output_start(wrong.output), "incorrect epoch was accepted");
 		const std::string rejected = obs_output_get_last_error(wrong.output);
 		check(rejected.find("session or clock epoch") != std::string::npos, "wrong error for epoch");
+		Route optional{"optional-scope", 74, 1};
+		if (fallback) {
+			create(optional, directory, audio, aac, "998d524b-6975-4db4-b6bc-4e8dafc498e7", true,
+			       frequency.QuadPart, true);
+			check(obs_output_start(optional.output), "optional observation blocked an ordinary shared-encoder output");
+		}
 		std::this_thread::sleep_for(1000ms);
+		if (fallback) {
+			stop(optional);
+			obs_output_release(optional.output);
+			check(!optional.rows.empty() && fs::file_size(directory / "optional-scope.mka") &&
+			      !fs::exists(directory / "optional-scope.mka.vgp") && !fs::exists(directory / "optional-scope.mka.vgassoc"),
+			      "missing ordinary media or foreign clock identity indexed");
+		}
 		stop(first);
 		check(obs_output_start(next.output), "start second generation");
 		std::this_thread::sleep_for(1000ms);
