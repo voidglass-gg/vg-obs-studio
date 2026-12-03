@@ -93,7 +93,7 @@ struct ffmpeg_muxer {
 	bool temporal_only;
 	bool temporal_unbound;
 	bool measure_temporal;
-	void *terminal_ack;
+	void *terminal_ack, *terminal_commit;
 	bool terminal_seen, terminal_fault, terminal_fenced, terminal_media_ok, terminal_for_stop;
 	char terminal_text[VG_TERMINAL_TEXT + 1];
 	void (*terminal_observer)(void *, const char *);

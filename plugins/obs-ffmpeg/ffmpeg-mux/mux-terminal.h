@@ -103,16 +103,19 @@ static inline int vg_terminal_decode(const char *text, struct vg_terminal *t)
 #include "native-index.h"
 
 /* The caller owns both byte guards until this returns. A live parent has
- * unlimited time to complete its single atomic registry write. */
+ * unlimited time inside the registry transaction. A lost terminal expires
+ * only once the helper has acquired that transaction mutex. */
 static inline void vg_terminal_publish(const char *event, uint32_t pid, const uint8_t scope[40],
 				       uint32_t media, uint64_t count, const struct vg_seal_result *seal,
 				       const char *failure)
 {
 	if (!event || strlen(event) > 160) return;
-	char name[176], text[VG_TERMINAL_TEXT + 1];
+	char name[180], text[VG_TERMINAL_TEXT + 1];
 	snprintf(name, sizeof(name), "%s.vgct1", event);
 	HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, pid);
-	HANDLE ack = OpenEventA(SYNCHRONIZE, FALSE, name);
+	HANDLE ack = OpenEventA(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, name);
+	snprintf(name, sizeof(name), "%s.vgct1.commit", event);
+	HANDLE commit = OpenMutexA(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, name);
 	struct vg_terminal t = {0};
 	memcpy(t.scope, scope, 40);
 	t.packets = count;
@@ -123,7 +126,7 @@ static inline void vg_terminal_publish(const char *event, uint32_t pid, const ui
 	memcpy(native_scope, scope, 32);
 	for (unsigned i = 32; i < 40; ++i)
 		native_scope[i] = scope[(i & ~3u) + 3u - (i & 3u)];
-	if (media == VG_MEDIA_FINALIZED && seal && seal->ready && !memcmp(native_scope, seal->scope, 40) && parent && ack) {
+	if (media == VG_MEDIA_FINALIZED && seal && seal->ready && !memcmp(native_scope, seal->scope, 40) && parent && ack && commit) {
 		t.ready = 1;
 		t.index_bytes = seal->index_bytes;
 		memcpy(t.commitment, seal->commitment, 32);
@@ -138,12 +141,36 @@ static inline void vg_terminal_publish(const char *event, uint32_t pid, const ui
 		sent = fprintf(stderr, "%.70s", text);
 	else
 		sent = fprintf(stderr, "%s\n", text);
-	/* A fence uniquely identifies this launch. It lets the parent reject
-	 * incomplete input and release the guard without waiting for pipe EOF. */
-	if (sent >= 0 && fprintf(stderr, "VGCE1 %s\n", event) > 0 && fflush(stderr) == 0 && parent && ack) {
+	/* If the reader never recognizes the fence it can be waiting for EOF.
+	 * Cancel under the SAME mutex that the reader must own before registering.
+	 * A writer already inside the transaction keeps its guards until ACK
+	 * or process death even when the ordinary notification deadline passes. */
+	const uint64_t output = vg_terminal_read(scope + 32, 4);
+	const char *drop = getenv("VOIDGLASS_SEAL_TEST_DROP_FENCE_OUTPUT");
+	const char *late = getenv("VOIDGLASS_SEAL_TEST_LATE_FENCE_OUTPUT");
+	const int replay = late && strtoul(late, NULL, 10) == output;
+	const int omit = replay || (drop && strtoul(drop, NULL, 10) == output);
+	const int notified = sent >= 0 && (omit || fprintf(stderr, "VGCE1 %s\n", event) > 0) &&
+			     fflush(stderr) == 0;
+	if (parent && ack && commit) {
 		HANDLE events[2] = {ack, parent};
-		WaitForMultipleObjects(2, events, FALSE, INFINITE);
+		/* Even a reported write/flush failure may have delivered the last
+		 * bytes. Revoke under the mutex before allowing either guard to go. */
+		DWORD wait = notified ? WaitForMultipleObjects(2, events, FALSE, 5000) : WAIT_FAILED;
+		if (wait != WAIT_OBJECT_0 && wait != WAIT_OBJECT_0 + 1) {
+			HANDLE grant[2] = {parent, commit};
+			DWORD locked = WaitForMultipleObjects(2, grant, FALSE, INFINITE);
+			if (locked == WAIT_OBJECT_0 + 1 || locked == WAIT_ABANDONED_0 + 1) {
+				if (WaitForSingleObject(ack, 0) == WAIT_TIMEOUT) {
+					SetEvent(ack);
+					fputs("[VGCT1.cancel] receipt deadline elapsed\n", stderr);
+					if (replay) fprintf(stderr, "VGCE1 %s\n", event);
+				}
+				ReleaseMutex(commit);
+			}
+		}
 	}
+	if (commit) CloseHandle(commit);
 	if (ack) CloseHandle(ack);
 	if (parent) CloseHandle(parent);
 }

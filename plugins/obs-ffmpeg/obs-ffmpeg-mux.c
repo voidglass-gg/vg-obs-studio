@@ -113,10 +113,15 @@ static bool terminal_line(struct ffmpeg_muxer *stream, const char *line, bool co
 	if (n >= f && !strcmp(line + n - f, fence)) {
 		if (n != f || !complete || stream->terminal_fenced) stream->terminal_fault = true;
 		stream->terminal_fenced = true;
+		/* The helper can cancel the grant under this same mutex while the
+		 * receipt is still in the pipe. A cancelled receipt stays invalid. */
+		DWORD lock = WaitForSingleObject(stream->terminal_commit, INFINITE);
+		const bool owned = lock == WAIT_OBJECT_0 || lock == WAIT_ABANDONED;
 		struct vg_terminal t;
 		uint8_t scope[40];
 		terminal_scope(stream, scope);
-		bool valid = !stream->terminal_fault && stream->terminal_seen &&
+		bool valid = lock == WAIT_OBJECT_0 && WaitForSingleObject(stream->terminal_ack, 0) == WAIT_TIMEOUT &&
+			     !stream->terminal_fault && stream->terminal_seen &&
 			     vg_terminal_decode(stream->terminal_text, &t) && !memcmp(t.scope, scope, 40);
 		if (valid && t.media_state == VG_MEDIA_FINALIZED)
 			valid = os_atomic_load_bool(&stream->terminal_for_stop) &&
@@ -126,6 +131,7 @@ static bool terminal_line(struct ffmpeg_muxer *stream, const char *line, bool co
 		if (stream->terminal_observer)
 			stream->terminal_observer(stream->packet_observer_data, valid ? stream->terminal_text : NULL);
 		SetEvent(stream->terminal_ack);
+		if (owned) ReleaseMutex(stream->terminal_commit);
 		return true;
 	}
 	if (!strncmp(line, "VGCT", 4)) {
@@ -180,6 +186,9 @@ static void *voidglass_drain_stderr(void *data)
 		line[used] = 0;
 		voidglass_stderr_line(stream, line, false);
 	}
+	/* No further receipt can be consumed once this sole reader exits. */
+	if (stream->terminal_ack && !stream->terminal_fenced)
+		SetEvent(stream->terminal_ack);
 	voidglass_log(stream, "output.stderr.drained", NULL, 0);
 	return NULL;
 }
@@ -254,6 +263,7 @@ static void ffmpeg_mux_destroy(void *data)
 		if (stream->pipe)
 			voidglass_finish_helper(stream);
 		os_process_args_destroy(stream->prepared_args);
+		if (stream->terminal_commit) CloseHandle(stream->terminal_commit);
 		if (stream->terminal_ack) CloseHandle(stream->terminal_ack);
 		CloseHandle(stream->file_opened_event);
 		pthread_mutex_destroy(&stream->observer_mutex);
@@ -393,6 +403,16 @@ observation_configured:;
 			if (stream->terminal_ack && GetLastError() == ERROR_ALREADY_EXISTS) {
 				CloseHandle(stream->terminal_ack);
 				stream->terminal_ack = NULL;
+			}
+			if (stream->terminal_ack) {
+				snprintf(ack_name, sizeof(ack_name), "%s.vgct1.commit", name);
+				stream->terminal_commit = CreateMutexA(NULL, FALSE, ack_name);
+				if (!stream->terminal_commit || GetLastError() == ERROR_ALREADY_EXISTS) {
+					if (stream->terminal_commit) CloseHandle(stream->terminal_commit);
+					stream->terminal_commit = NULL;
+					CloseHandle(stream->terminal_ack);
+					stream->terminal_ack = NULL;
+				}
 			}
 		}
 		dstr_copy(&stream->voidglass_log_context, obs_data_get_string(settings, "voidglass_log_context"));
@@ -1124,6 +1144,8 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 				if (dstr_is_empty(&stream->helper_error)) {
 					if (stream->audio_only && !stream->sent_headers && !opened && !code && ret == FFM_ERROR)
 						dstr_copy(&stream->helper_error, "MKA stopped before its first media packet");
+					else if (stream->terminal_ack && stream->temporal_frequency && !stream->terminal_media_ok)
+						dstr_copy(&stream->helper_error, "missing or invalid scoped media finalization receipt");
 					else
 						dstr_printf(&stream->helper_error, "mux helper did not finalize the file (exit code %d)",
 							    ret);
