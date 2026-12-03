@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <libavformat/avformat.h>
 #include "mux-proof.h"
+#ifdef VG_NATIVE_TEMPORAL
+#include "mux-geometry.h"
+#endif
 
 struct vg_mux_receipt {
 	FILE *file;
@@ -13,7 +16,11 @@ struct vg_mux_receipt {
 	uint64_t written;
 	size_t pending_bytes;
 	bool pcm_provenance;
+	bool temporal_only;
 	bool failed;
+#ifdef VG_NATIVE_TEMPORAL
+	struct vg_mux_geometry geometry;
+#endif
 };
 
 bool vg_mux_receipt_open(struct vg_mux_receipt *receipt, AVFormatContext *output, const char *path);

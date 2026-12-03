@@ -27,6 +27,7 @@
 #include "ffmpeg-mux.h"
 #include "mux-pcm.h"
 #include "mux-receipt.h"
+#include "mux-temporal-control.h"
 
 #include <util/threading.h>
 #include <util/platform.h>
@@ -104,6 +105,8 @@ struct main_params {
 	bool association;
 	bool pcm_provenance;
 	bool proof_diagnostics;
+	uint64_t temporal_frequency;
+	bool temporal_only;
 	int codec_tag;
 };
 
@@ -275,8 +278,23 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 
 	av_packet_free(&ffm->packet);
 
-	if (ffm->params.association)
-		success = vg_mux_receipt_finish(&ffm->receipt, input_complete && success);
+	bool associated = true;
+	if (ffm->params.association) {
+		associated = vg_mux_receipt_finish(&ffm->receipt, input_complete && success);
+		if (!ffm->params.temporal_only)
+			success = associated;
+	}
+#ifdef VG_NATIVE_TEMPORAL
+	if (ffm->receipt.geometry.index) {
+		int64_t bytes = os_get_file_size(ffm->params.file);
+		if (!associated)
+			vg_index_invalid(ffm->receipt.geometry.index);
+		struct vg_mux_geometry *g = &ffm->receipt.geometry;
+		vg_index_writer_cost(g->index, g->elapsed_ns, g->longest_ns, g->masters);
+		vg_index_close(ffm->receipt.geometry.index, bytes >= 0 ? (uint64_t)bytes : 0, ffm->proof_received,
+			       input_complete && success && bytes >= 0);
+	}
+#endif
 	memset(ffm, 0, sizeof(*ffm));
 	return success;
 }
@@ -455,6 +473,20 @@ static bool init_params(int *argc, char ***argv, struct main_params *params, str
 		params->proof_diagnostics = true;
 		(*argc)--;
 		(*argv)++;
+	}
+	if (*argc > 0 && (!strcmp(**argv, "--vg-temporal") || !strcmp(**argv, "--vg-temporal-only"))) {
+		if (*argc < 3 || !params->pcm_provenance)
+			return false;
+		const char *frequency = (*argv)[1];
+		char *end;
+		errno = 0;
+		unsigned long long hz = strtoull(frequency, &end, 10);
+		if (*frequency < '0' || *frequency > '9' || *end || !hz || errno == ERANGE)
+			return false;
+		params->temporal_frequency = hz;
+		params->temporal_only = !strcmp(**argv, "--vg-temporal-only");
+		*argc -= 2;
+		*argv += 2;
 	}
 	if (*argc > 0)
 		params->file_open_event = **argv;
@@ -1126,9 +1158,23 @@ static int ffmpeg_mux_init_context(struct ffmpeg_mux *ffm)
 		return FFM_ERROR;
 
 	ffm->receipt.pcm_provenance = ffm->params.pcm_provenance;
-	if (ffm->params.association && (!ffm->params.file_open_event ||
-	    !vg_mux_receipt_open(&ffm->receipt, ffm->output, ffm->params.file)))
-		return FFM_ERROR;
+	ffm->receipt.temporal_only = ffm->params.temporal_only;
+#ifdef VG_NATIVE_TEMPORAL
+	if (ffm->params.temporal_frequency)
+		ffm->receipt.geometry.index = vg_index_create(ffm->params.file, ffm->params.temporal_frequency);
+#endif
+	if (ffm->params.association) {
+		if (!ffm->params.file_open_event)
+			return FFM_ERROR;
+		if (!vg_mux_receipt_open(&ffm->receipt, ffm->output, ffm->params.file)) {
+			if (!ffm->params.temporal_only)
+				return FFM_ERROR;
+			ffm->receipt.failed = true;
+#ifdef VG_NATIVE_TEMPORAL
+			vg_index_invalid(ffm->receipt.geometry.index);
+#endif
+		}
+	}
 
 	return open_output_file(ffm);
 }
@@ -1207,6 +1253,18 @@ static inline int64_t rescale_ts(struct ffmpeg_mux *ffm, AVRational codec_time_b
 				AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
 }
 
+static bool accept_metadata_failure(struct ffmpeg_mux *ffm, const char *reason)
+{
+	fprintf(stderr, "%s: %s\n", ffm->params.temporal_only ? "voidglass temporal index" : "voidglass mux error", reason);
+	if (!ffm->params.temporal_only)
+		return false;
+	ffm->receipt.failed = true;
+#ifdef VG_NATIVE_TEMPORAL
+	vg_index_invalid(ffm->receipt.geometry.index);
+#endif
+	return true;
+}
+
 static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struct ffm_packet_info *info,
 				     const struct vg_mux_proof *proof, const uint8_t *pcm, size_t pcm_size)
 {
@@ -1234,22 +1292,23 @@ static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struc
 
 	if (proof) {
 		const uint8_t *p = proof->bytes;
-		if ((info->type == FFM_PACKET_VIDEO && info->index != 0) ||
+		if (!(ffm->params.temporal_only && ffm->receipt.failed) &&
+		    ((info->type == FFM_PACKET_VIDEO && info->index != 0) ||
 		    !vg_valid_proof(proof, (uint32_t)idx + 1, info->type == FFM_PACKET_VIDEO) ||
 		    (ffm->proof_received && (memcmp(p + 4, ffm->first_proof.bytes + 4, 24) ||
-					 memcmp(p + 52, ffm->first_proof.bytes + 52, 16)))) {
-			fprintf(stderr, "voidglass mux error: inconsistent mux proof\n");
-			return false;
+					 memcmp(p + 52, ffm->first_proof.bytes + 52, 16))))) {
+			if (!accept_metadata_failure(ffm, "inconsistent mux proof"))
+				return false;
 		}
 		if (ffm->params.association) {
-			if (pcm_size && !vg_valid_pcm(pcm, pcm_size, proof, (uint32_t)ffm->audio[info->index].sample_rate,
+			if (!ffm->receipt.failed && pcm_size && !vg_valid_pcm(pcm, pcm_size, proof, (uint32_t)ffm->audio[info->index].sample_rate,
 						      (uint32_t)ffm->audio[info->index].frame_size)) {
-				fputs("voidglass mux error: inconsistent PCM provenance\n", stderr);
-				return false;
+				if (!accept_metadata_failure(ffm, "inconsistent PCM provenance"))
+					return false;
 			}
-			if (!vg_mux_receipt_attach_pcm(&ffm->receipt, ffm->packet, proof, pcm, pcm_size)) {
-				fputs("voidglass mux error: cannot attach native unit identity\n", stderr);
-				return false;
+			if (!ffm->receipt.failed && !vg_mux_receipt_attach_pcm(&ffm->receipt, ffm->packet, proof, pcm, pcm_size)) {
+				if (!accept_metadata_failure(ffm, "cannot attach native unit identity"))
+					return false;
 			}
 		} else {
 			if (av_packet_get_side_data(ffm->packet, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL, NULL))
@@ -1378,6 +1437,22 @@ int main(int argc, char *argv[])
 			fail = true;
 			break;
 		}
+		if (info.type == FFM_PACKET_TEMPORAL_CONTROL) {
+			struct vg_temporal_control control;
+			if (!ffm.params.temporal_frequency || info.size != sizeof(control) ||
+			    safe_read(&control, sizeof(control)) != sizeof(control)) {
+				fputs("voidglass mux error: unreadable temporal control frame\n", stderr);
+				fail = true;
+				break;
+			}
+#ifdef VG_NATIVE_TEMPORAL
+			if (control.track != info.index || info.pts || info.dts || info.keyframe)
+				vg_index_invalid(ffm.receipt.geometry.index);
+			else
+				vg_index_control(ffm.receipt.geometry.index, &control);
+#endif
+			continue;
+		}
 		if (info.type == FFM_PACKET_ASSOCIATION_END) {
 			/* The stop record's PTS field counts complete media records on the pipe. */
 			association_end = association && !info.size && !info.index && !info.keyframe && !info.dts &&
@@ -1402,8 +1477,11 @@ int main(int argc, char *argv[])
 		const bool tagged_video = info.type == FFM_PACKET_VIDEO_PROOF;
 		const bool tagged_pcm = info.type == FFM_PACKET_AUDIO_PCM_PROOF;
 		const bool tagged = tagged_video || tagged_pcm || info.type == FFM_PACKET_AUDIO_PROOF;
+		const bool plain_fallback = ffm.params.temporal_only && !tagged &&
+					    (info.type == FFM_PACKET_VIDEO || info.type == FFM_PACKET_AUDIO) &&
+					    info.size && info.size <= INT_MAX;
 		struct vg_mux_proof proof;
-		if (expect_identity != tagged || (tagged && (info.size == 0 || info.size > INT_MAX ||
+		if ((!plain_fallback && expect_identity != tagged) || (tagged && (info.size == 0 || info.size > INT_MAX ||
 		    tagged_pcm != (ffm.params.pcm_provenance && !tagged_video) ||
 		    safe_read(proof.bytes, sizeof(proof.bytes)) != sizeof(proof.bytes)))) {
 			fprintf(stderr, "voidglass mux error: missing, truncated or unexpected proof\n");
@@ -1427,6 +1505,13 @@ int main(int argc, char *argv[])
 		}
 		resize_buf_resize(&rb, info.size);
 		if (safe_read(rb.buf, info.size) == info.size) {
+			/* The producer still owns a valid encoded payload when its
+			 * per-unit temporal metadata is unavailable. STOP counts it. */
+			if (plain_fallback) {
+				if (!ffm.receipt.failed)
+					accept_metadata_failure(&ffm, "packet without native identity");
+				++ffm.proof_received;
+			}
 			fail = !ffmpeg_mux_packet(&ffm, rb.buf, &info, tagged ? &proof : NULL, pcm, pcm_size);
 		} else {
 			fprintf(stderr, "voidglass mux error: incomplete media packet\n");

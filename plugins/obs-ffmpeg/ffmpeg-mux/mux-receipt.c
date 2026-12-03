@@ -37,9 +37,23 @@ static void observe_block(void *opaque, const AVPacket *packet, unsigned track, 
 	if (!unit || unit->written || unit->pcm_size != packet->opaque_ref->size - sizeof(*unit) ||
 	    track != AV_RB32(unit->identity.bytes + 28) || !track_uid || block_offset < 0) {
 		receipt->failed = true;
+#ifdef VG_NATIVE_TEMPORAL
+		vg_index_invalid(receipt->geometry.index);
+#endif
 		return;
 	}
 
+#ifdef VG_NATIVE_TEMPORAL
+	if (receipt->geometry.index)
+		vg_index_associate(receipt->geometry.index, unit->identity.bytes, (const uint8_t *)(unit + 1),
+				   unit->pcm_size, track, track_uid, cluster, (uint64_t)block_offset, timestamp);
+#endif
+
+	if (receipt->temporal_only) {
+		unit->written = true;
+		++receipt->written;
+		return;
+	}
 	uint8_t row[VG_PROOF_SIZE + 32 + 4];
 	memcpy(row, unit->identity.bytes, VG_PROOF_SIZE);
 	AV_WB64(row + VG_PROOF_SIZE, track_uid);
@@ -66,12 +80,27 @@ bool vg_mux_receipt_open(struct vg_mux_receipt *receipt, AVFormatContext *output
 	register_observer register_block_observer;
 	memcpy(&register_block_observer, &address, sizeof(register_block_observer));
 	if (register_block_observer && register_block_observer(output, observe_block, receipt) == 0) {
+#ifdef VG_NATIVE_TEMPORAL
+		if (receipt->geometry.index) {
+			typedef int (*register_master)(AVFormatContext *, void (*)(void *, uint32_t, uint64_t, int64_t,
+									int64_t, const uint8_t *, int), void *);
+			register_master install = NULL;
+			address = GetProcAddress(avformat, "av_voidglass_set_matroska_master_observer_v2");
+			memcpy(&install, &address, sizeof(install));
+			if (!install || install(output, vg_observe_master, &receipt->geometry) != 0) {
+				vg_index_invalid(receipt->geometry.index);
+				fputs("voidglass temporal index: serialized master observer v2 unavailable\n", stderr);
+			}
+		}
+#endif
+		receipt->last_ordinal = av_calloc(output->nb_streams, sizeof(*receipt->last_ordinal));
+		if (receipt->temporal_only)
+			return receipt->last_ordinal != NULL;
 		struct dstr final = {0}, pending = {0};
 		char *uuid = os_generate_uuid();
 		dstr_printf(&final, "%s.vgassoc", path);
 		dstr_printf(&pending, "%s.%s.part", final.array, uuid);
 		bfree(uuid);
-		receipt->last_ordinal = av_calloc(output->nb_streams, sizeof(*receipt->last_ordinal));
 		if (receipt->last_ordinal && os_utf8_to_wcs_ptr(final.array, 0, &receipt->final_path) &&
 		    os_utf8_to_wcs_ptr(pending.array, 0, &receipt->pending_path))
 			receipt->file = _wfopen(receipt->pending_path, L"wbxN");
@@ -88,7 +117,8 @@ bool vg_mux_receipt_open(struct vg_mux_receipt *receipt, AVFormatContext *output
 	(void)output;
 	(void)path;
 #endif
-	fputs("voidglass mux error: libavformat Matroska block observer v1 unavailable\n", stderr);
+	fprintf(stderr, "%s: libavformat Matroska block observer v1 unavailable\n",
+		receipt->temporal_only ? "voidglass temporal index" : "voidglass mux error");
 	return false;
 }
 
@@ -112,7 +142,8 @@ bool vg_mux_receipt_attach_pcm(struct vg_mux_receipt *receipt, AVPacket *packet,
 	const size_t bytes = sizeof(struct receipt_unit) + pcm_size;
 	if (receipt->pcm_provenance) {
 		if (bytes > VG_RECEIPT_MAX_PENDING - receipt->pending_bytes) {
-			fputs("voidglass mux error: association metadata budget exhausted\n", stderr);
+			fprintf(stderr, "%s: association metadata budget exhausted\n",
+				receipt->temporal_only ? "voidglass temporal index" : "voidglass mux error");
 			return false;
 		}
 		uint8_t *buffer = av_mallocz(bytes);
@@ -147,7 +178,8 @@ bool vg_mux_receipt_attach(struct vg_mux_receipt *receipt, AVPacket *packet, con
 
 bool vg_mux_receipt_finish(struct vg_mux_receipt *receipt, bool media_closed)
 {
-	bool published = false;
+	bool published = receipt->temporal_only && media_closed && !receipt->failed &&
+			 !receipt->pending_bytes && receipt->written == receipt->accepted;
 	if (receipt->file) {
 		bool complete = media_closed && !receipt->failed && !receipt->pending_bytes &&
 				receipt->written == receipt->accepted;
@@ -172,7 +204,7 @@ bool vg_mux_receipt_finish(struct vg_mux_receipt *receipt, bool media_closed)
 	av_freep(&receipt->last_ordinal);
 	bfree(receipt->pending_path);
 	bfree(receipt->final_path);
-	if (media_closed && !published)
+	if (media_closed && !published && !receipt->temporal_only)
 		fputs("voidglass mux error: association receipt not committed\n", stderr);
 	return published;
 }
