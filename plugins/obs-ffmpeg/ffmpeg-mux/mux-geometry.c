@@ -236,6 +236,13 @@ static bool block(struct vg_mux_geometry *g, const uint8_t *buf, struct element 
 static bool master(struct vg_mux_geometry *g, uint32_t id, uint64_t ordinal, int64_t outer, int64_t data,
 		   const uint8_t *buf, int size)
 {
+	if (!id && g->seal && !buf && !size && outer >= 0 && data > outer && ordinal &&
+	    ordinal <= INT64_MAX - (uint64_t)data && !g->shift_delta) {
+		g->shift_start = (uint64_t)outer;
+		g->shift_end = (uint64_t)data;
+		g->shift_delta = ordinal;
+		return true;
+	}
 	if (!buf || size <= 0 || outer < 0 || data <= outer || data > INT64_MAX - size)
 		return false;
 	if (id == 0x1549a966) {

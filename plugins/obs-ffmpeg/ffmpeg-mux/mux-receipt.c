@@ -85,11 +85,12 @@ bool vg_mux_receipt_open(struct vg_mux_receipt *receipt, AVFormatContext *output
 			typedef int (*register_master)(AVFormatContext *, void (*)(void *, uint32_t, uint64_t, int64_t,
 									int64_t, const uint8_t *, int), void *);
 			register_master install = NULL;
-			address = GetProcAddress(avformat, "av_voidglass_set_matroska_master_observer_v2");
+			address = GetProcAddress(avformat, receipt->geometry.seal ? "av_voidglass_set_matroska_master_observer_v3" :
+									     "av_voidglass_set_matroska_master_observer_v2");
 			memcpy(&install, &address, sizeof(install));
 			if (!install || install(output, vg_observe_master, &receipt->geometry) != 0) {
 				vg_index_invalid(receipt->geometry.index);
-				fputs("voidglass temporal index: serialized master observer v2 unavailable\n", stderr);
+				fputs("voidglass temporal index: serialized master observer unavailable\n", stderr);
 			}
 		}
 #endif

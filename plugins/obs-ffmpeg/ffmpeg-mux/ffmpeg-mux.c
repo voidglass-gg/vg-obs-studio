@@ -28,6 +28,11 @@
 #include "mux-pcm.h"
 #include "mux-receipt.h"
 #include "mux-temporal-control.h"
+#ifdef VG_NATIVE_TEMPORAL
+#include "mux-media-guard.h"
+#define VG_TERMINAL_HELPER
+#include "mux-terminal.h"
+#endif
 
 #include <util/threading.h>
 #include <util/platform.h>
@@ -107,6 +112,11 @@ struct main_params {
 	bool proof_diagnostics;
 	uint64_t temporal_frequency;
 	bool temporal_only;
+#ifdef VG_NATIVE_TEMPORAL
+	bool seal;
+	uint32_t parent_pid;
+	uint8_t scope[40];
+#endif
 	int codec_tag;
 };
 
@@ -163,6 +173,9 @@ struct ffmpeg_mux {
 	uint64_t proof_received;
 	struct vg_mux_receipt receipt;
 	struct io_buffer io;
+#ifdef VG_NATIVE_TEMPORAL
+	struct vg_media_guard *guard;
+#endif
 };
 
 #define SRT_PROTO "srt"
@@ -219,6 +232,10 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 {
 	const bool strict = ffm->params.proof || ffm->params.association || ffm->params.file_open_event != NULL;
 	bool success = true;
+#ifdef VG_NATIVE_TEMPORAL
+	struct vg_seal_media facts = {0};
+	vg_guard_begin_trailer(ffm->guard);
+#endif
 	if (ffm->initialized) {
 		const int ret = av_write_trailer(ffm->output);
 		if (strict || ffm->io.active) {
@@ -258,6 +275,11 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 		deque_free(&ffm->io.data);
 	}
 
+#ifdef VG_NATIVE_TEMPORAL
+	if (ffm->params.seal && vg_guard_close_writer(ffm->guard, &facts) < 0)
+		success = false;
+	const bool physical = success && ffm->initialized && input_complete;
+#endif
 	free_avformat(ffm);
 
 	header_free(&ffm->video_header);
@@ -285,7 +307,29 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 			success = associated;
 	}
 #ifdef VG_NATIVE_TEMPORAL
-	if (ffm->receipt.geometry.index) {
+	if (ffm->params.seal) {
+		struct vg_mux_geometry *g = &ffm->receipt.geometry;
+		struct vg_seal_result result = {0};
+		facts.units = ffm->proof_received;
+		facts.shift_start = g->shift_start;
+		facts.shift_end = g->shift_end;
+		facts.shift_delta = g->shift_delta;
+		const char *why = vg_guard_index_failure(ffm->guard);
+		if (g->index) {
+			if (!associated)
+				vg_index_invalid(g->index);
+			if (why)
+				vg_index_reject_seal(g->index, why);
+			vg_index_writer_cost(g->index, g->elapsed_ns, g->longest_ns, g->masters);
+			vg_index_finish_guarded(g->index, &facts, physical, &result);
+		}
+		result.media_bytes = facts.media_bytes;
+		vg_terminal_publish(ffm->params.file_open_event, ffm->params.parent_pid, ffm->params.scope,
+				    physical ? VG_MEDIA_FINALIZED : VG_MEDIA_FAILED, facts.units, &result,
+				    physical ? why : "media_finalization_failed");
+		vg_index_release(g->index);
+		vg_guard_release(ffm->guard);
+	} else if (ffm->receipt.geometry.index) {
 		int64_t bytes = os_get_file_size(ffm->params.file);
 		if (!associated)
 			vg_index_invalid(ffm->receipt.geometry.index);
@@ -488,6 +532,22 @@ static bool init_params(int *argc, char ***argv, struct main_params *params, str
 		*argc -= 2;
 		*argv += 2;
 	}
+#ifdef VG_NATIVE_TEMPORAL
+	if (*argc > 0 && !strcmp(**argv, "--vg-seal-v1")) {
+		if (*argc != 4 || !params->temporal_frequency || !vg_terminal_scope_decode((*argv)[1], params->scope))
+			return false;
+		char *end;
+		const char *text = (*argv)[2];
+		errno = 0;
+		unsigned long long pid = strtoull(text, &end, 10);
+		if (*text < '0' || *text > '9' || *end || !pid || pid > UINT32_MAX || errno == ERANGE)
+			return false;
+		params->parent_pid = (uint32_t)pid;
+		params->seal = true;
+		*argc -= 3;
+		*argv += 3;
+	}
+#endif
 	if (*argc > 0)
 		params->file_open_event = **argv;
 
@@ -1040,6 +1100,20 @@ static inline int open_output_file(struct ffmpeg_mux *ffm)
 	}
 
 	if ((format->flags & AVFMT_NOFILE) == 0) {
+#ifdef VG_NATIVE_TEMPORAL
+		if (ffm->params.seal) {
+			ret = vg_guard_open(&ffm->guard, ffm->output, ffm->params.file);
+			if (ret < 0)
+				return FFM_ERROR;
+			HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, ffm->params.file_open_event);
+			bool signaled = event && SetEvent(event);
+			if (event)
+				CloseHandle(event);
+			if (!signaled)
+				return FFM_ERROR;
+			fprintf(stderr, "exclusive file opened\n");
+		} else
+#endif
 		if (!ffmpeg_mux_is_network(ffm)) {
 			// If not outputting to a network, write to a deque
 			// instead of relying on ffmpeg disk output. This hopefully
@@ -1160,8 +1234,13 @@ static int ffmpeg_mux_init_context(struct ffmpeg_mux *ffm)
 	ffm->receipt.pcm_provenance = ffm->params.pcm_provenance;
 	ffm->receipt.temporal_only = ffm->params.temporal_only;
 #ifdef VG_NATIVE_TEMPORAL
-	if (ffm->params.temporal_frequency)
+	if (ffm->params.temporal_frequency) {
 		ffm->receipt.geometry.index = vg_index_create(ffm->params.file, ffm->params.temporal_frequency);
+		if (ffm->params.seal) {
+			ffm->receipt.geometry.seal = true;
+			vg_index_enable_seal(ffm->receipt.geometry.index);
+		}
+	}
 #endif
 	if (ffm->params.association) {
 		if (!ffm->params.file_open_event)

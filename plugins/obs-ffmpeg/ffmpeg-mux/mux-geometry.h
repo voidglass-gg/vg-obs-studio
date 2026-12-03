@@ -9,7 +9,8 @@ struct vg_mux_geometry {
 	struct vg_index_track tracks[16];
 	size_t track_count;
 	uint64_t elapsed_ns, longest_ns, masters;
-	bool failed;
+	bool failed, seal;
+	uint64_t shift_start, shift_end, shift_delta;
 };
 
 /* Called on the serializer thread, before FFmpeg releases/reuses the view. */

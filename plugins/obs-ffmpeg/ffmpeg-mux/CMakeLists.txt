@@ -29,7 +29,7 @@ if(VOIDGLASS_TEMPORAL_SOURCE_DIR AND WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
   target_link_libraries(vg-native-temporal PRIVATE OpenSSL::Crypto $<$<PLATFORM_ID:Windows>:psapi>)
   target_link_libraries(obs-ffmpeg-mux PRIVATE vg-native-temporal)
   target_compile_definitions(obs-ffmpeg-mux PRIVATE VG_NATIVE_TEMPORAL=1)
-  target_sources(obs-ffmpeg-mux PRIVATE mux-geometry.c mux-geometry.h)
+  target_sources(obs-ffmpeg-mux PRIVATE mux-geometry.c mux-geometry.h mux-media-guard.c mux-media-guard.h)
 endif()
 
 target_link_libraries(
