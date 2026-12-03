@@ -15,7 +15,7 @@ typedef DARRAY(struct encoder_packet) mux_packets_t;
 struct temporal_cursor {
 	obs_encoder_t *encoder;
 	uint64_t cursor, emitted;
-	bool declared, begun, unavailable;
+	bool declared, begun, unavailable, pcm_pool_missing;
 };
 #endif
 
@@ -90,6 +90,7 @@ struct ffmpeg_muxer {
 	uint64_t association_packets;
 	uint64_t temporal_frequency;
 	bool temporal_only;
+	bool temporal_unbound;
 	bool measure_temporal;
 	uint64_t temporal_reads, temporal_busy, temporal_bytes, temporal_copy_ticks;
 	uint64_t temporal_pipe_calls, temporal_pipe_ticks, temporal_pipe_max;

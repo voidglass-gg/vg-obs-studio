@@ -275,6 +275,9 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 
 #ifdef _WIN32
 	if (obs_data_has_user_value(settings, "voidglass_proof_session")) {
+		const bool only = obs_data_get_bool(settings, "voidglass_temporal_only") &&
+				  obs_data_get_bool(settings, "voidglass_temporal_index") &&
+				  !obs_data_get_bool(settings, "voidglass_proof_diagnostics");
 		const long long id = obs_data_get_int(settings, "voidglass_proof_output");
 		const long long gen = obs_data_get_int(settings, "voidglass_proof_generation");
 		const char *session = obs_data_get_string(settings, "voidglass_proof_session");
@@ -282,6 +285,10 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 		if (stream->is_network || (!stream->audio_only && !obs_data_get_bool(settings, "voidglass_exclusive")) ||
 		    id <= 0 || id > UINT32_MAX || gen <= 0 || gen > UINT32_MAX ||
 		    !proof_uuid(session, stream->proof_session) || !proof_uuid(epoch, stream->proof_epoch)) {
+			if (only) {
+				warn("native temporal index unavailable: no admitted mux scope");
+				goto observation_configured;
+			}
 			obs_output_set_last_error(output, "mux identity requires local exclusive output, UUID session/epoch and positive 32-bit output/generation IDs");
 			bfree(stream);
 			return NULL;
@@ -291,7 +298,11 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 		long long frequency = obs_data_get_int(settings, "voidglass_temporal_frequency");
 		if (stream->association_receipt && frequency > 0 && obs_data_get_bool(settings, "voidglass_temporal_index"))
 			stream->temporal_frequency = (uint64_t)frequency;
-		stream->temporal_only = obs_data_get_bool(settings, "voidglass_temporal_only");
+		stream->temporal_only = only;
+		if (only && !stream->temporal_frequency) {
+			stream->mux_identity_enabled = stream->association_receipt = false;
+			warn("native temporal index unavailable: no admitted QPC frequency");
+		}
 		char measure[2] = {0};
 		stream->measure_temporal = stream->temporal_frequency &&
 			GetEnvironmentVariableA("VOIDGLASS_TEMPORAL_MEASURE", measure, sizeof(measure)) == 1 && measure[0] == '1';
@@ -300,6 +311,7 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 		stream->proof_output = (uint32_t)id;
 		stream->proof_generation = (uint32_t)gen;
 	}
+observation_configured:;
 #endif
 
 	signal_handler_t *sh = obs_output_get_signal_handler(output);
@@ -561,16 +573,53 @@ static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **
 }
 
 #ifdef _WIN32
+/* Keep the ordinary exclusive media arguments when an optional index does
+ * not cover this route. Explicit J5 receipt and proof requests stay strict. */
+static void disable_temporal_only(struct ffmpeg_muxer *stream, const char *why)
+{
+	warn("native temporal index unavailable: %s", why);
+	stream->mux_identity_enabled = stream->association_receipt = stream->temporal_only = false;
+	stream->temporal_frequency = 0;
+	os_process_args_destroy(stream->prepared_args);
+	stream->prepared_args = NULL;
+}
+
+static void check_temporal_profile(struct ffmpeg_muxer *stream, obs_data_t *settings)
+{
+	if (!stream->temporal_only || !stream->temporal_frequency)
+		return;
+	const char *ext = strrchr(obs_data_get_string(settings, "path"), '.');
+	bool supported = ext && (!astrcmpi(ext, ".mkv") || !astrcmpi(ext, ".mka")) &&
+			 !obs_data_get_bool(settings, "split_file");
+	obs_encoder_t *video = obs_output_get_video_encoder(stream->output);
+	const char *codec = video ? obs_encoder_get_codec(video) : NULL;
+	supported = supported && (!video || (codec && !strcmp(codec, "h264")));
+	for (size_t i = 0; supported && i < MAX_AUDIO_MIXES; ++i) {
+		obs_encoder_t *audio = obs_output_get_audio_encoder(stream->output, i);
+		codec = audio ? obs_encoder_get_codec(audio) : NULL;
+		supported = !audio || (codec && !strcmp(codec, "aac"));
+	}
+	if (!supported)
+		disable_temporal_only(stream, "output profile");
+}
+
 static void voidglass_preflight_command(void *data, calldata_t *cd)
 {
 	struct ffmpeg_muxer *stream = data;
 	pthread_mutex_lock(&stream->observer_mutex);
 	if (!stream->exclusive_started) {
 		obs_data_t *settings = obs_output_get_settings(stream->output);
+		check_temporal_profile(stream, settings);
 		os_process_args_t *args = NULL;
 		build_command_line(stream, &args, obs_data_get_string(settings, "path"));
+		size_t units = os_process_args_windows_command_line_size(args);
+		if (stream->temporal_only && (!units || units > OS_WINDOWS_COMMAND_LINE_LIMIT)) {
+			disable_temporal_only(stream, "helper command budget");
+			os_process_args_destroy(args);
+			build_command_line(stream, &args, obs_data_get_string(settings, "path"));
+			units = os_process_args_windows_command_line_size(args);
+		}
 		obs_data_release(settings);
-		const size_t units = os_process_args_windows_command_line_size(args);
 		const bool fits = units && units <= OS_WINDOWS_COMMAND_LINE_LIMIT;
 		calldata_set_int(cd, "units", (long long)units);
 		calldata_set_bool(cd, "fits", fits);
@@ -776,6 +825,7 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 	update_encoder_settings(stream, path);
 
 #ifdef _WIN32
+	check_temporal_profile(stream, settings);
 	if (stream->mux_identity_enabled) {
 		const char *ext = strrchr(path, '.');
 		if (!ext || (astrcmpi(ext, ".mkv") && astrcmpi(ext, ".mka"))) {
@@ -795,12 +845,18 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 				bound = obs_encoder_bind_mux_identity(encoder, stream->proof_session, stream->proof_epoch,
 								      stream->proof_diagnostics);
 				if (bound && stream->association_receipt && !obs_encoder_enable_pcm_provenance(encoder)) {
+					if (stream->temporal_only) {
+						stream->temporal_tracks[i + !stream->audio_only].pcm_pool_missing = true;
+						continue;
+					}
 					obs_output_set_last_error(stream->output, "cannot enable encoder PCM provenance");
 					return false;
 				}
 			}
 		}
-		if (!bound) {
+		if (!bound && stream->temporal_only) {
+			disable_temporal_only(stream, "shared encoder belongs to another clock scope");
+		} else if (!bound) {
 			obs_output_set_last_error(stream->output, "mux identity conflicts with the encoder session or clock epoch");
 			return false;
 		}
@@ -1210,7 +1266,8 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 	struct vg_mux_proof proof;
 	uint8_t pcm[4 + VG_PCM_MAX_SIZE];
 	size_t pcm_size = 0;
-	const bool tagged = stream->mux_identity_enabled && !codec_header;
+	const bool observed_media = stream->mux_identity_enabled && !codec_header;
+	bool tagged = observed_media && !stream->temporal_unbound;
 	if (tagged) {
 		const uint32_t track = is_video ? 1 : (uint32_t)packet->track_idx + (stream->audio_only ? 1 : 2);
 		uint8_t *p = proof.bytes;
@@ -1226,25 +1283,45 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 		p[50] = packet->proof_status;
 		p[51] = 0;
 		memcpy(p + 52, packet->proof_clock_epoch, 16);
-		if (!vg_valid_proof(&proof, track, is_video) || packet->size > INT_MAX ||
-		    memcmp(packet->proof_session, stream->proof_session, 16) ||
-		    memcmp(packet->proof_clock_epoch, stream->proof_epoch, 16)) {
-			warn("invalid mux proof");
+		if (packet->size > INT_MAX) {
+			warn("media packet exceeds muxer size limit");
 			signal_failure(stream);
 			return false;
 		}
+		if (!vg_valid_proof(&proof, track, is_video) ||
+		    memcmp(packet->proof_session, stream->proof_session, 16) ||
+		    memcmp(packet->proof_clock_epoch, stream->proof_epoch, 16)) {
+			tagged = false;
+		}
 		info.type = is_video ? FFM_PACKET_VIDEO_PROOF : FFM_PACKET_AUDIO_PROOF;
-		if (stream->association_receipt && !is_video) {
-			pcm_size = pack_pcm(pcm + 4, packet, &proof);
-			if (!pcm_size) {
-				warn("invalid PCM provenance");
-				signal_failure(stream);
-				return false;
+		if (tagged && stream->association_receipt && !is_video) {
+			if (track <= 1 + MAX_AUDIO_MIXES && stream->temporal_tracks[track - 1].pcm_pool_missing &&
+			    !packet->pcm_provenance) {
+				/* The native AAC encoder still owns the original PTS and
+				 * frame size. Preserve the association and unknown cells. */
+				struct encoder_packet missing = *packet;
+				missing.pcm_provenance_status = OBS_PCM_STORAGE_LIMIT;
+				missing.pcm_provenance_samples = (uint32_t)obs_encoder_get_frame_size(packet->encoder);
+				missing.pcm_provenance_rate = obs_encoder_get_sample_rate(packet->encoder);
+				pcm_size = pack_pcm(pcm + 4, &missing, &proof);
+			} else {
+				pcm_size = pack_pcm(pcm + 4, packet, &proof);
 			}
+			tagged = pcm_size != 0;
 			AV_WB32(pcm, (uint32_t)pcm_size);
 			info.type = FFM_PACKET_AUDIO_PCM_PROOF;
 		}
-		if (stream->proof_diagnostics) {
+		if (!tagged) {
+			warn("invalid native packet identity or PCM attachment");
+			if (!stream->temporal_only) {
+				signal_failure(stream);
+				return false;
+			}
+			/* The ordinary record is unambiguous in temporal-only mode.
+			 * The helper invalidates the index and still writes the bytes. */
+			stream->temporal_unbound = true;
+			info.type = is_video ? FFM_PACKET_VIDEO : FFM_PACKET_AUDIO;
+		} else if (stream->proof_diagnostics) {
 			char hex[VG_PROOF_SIZE * 2 + 1];
 			obs_mux_proof_hex(proof.bytes, sizeof(proof.bytes), hex);
 			blog(LOG_INFO, "[VGQ1.send] encoder=%p token=%s pts=%" PRId64 " dts=%" PRId64,
@@ -1299,7 +1376,7 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 
 	stream->total_bytes += packet->size;
 #ifdef _WIN32
-	if (tagged && stream->association_receipt)
+	if (observed_media && stream->association_receipt)
 		++stream->association_packets;
 #endif
 
