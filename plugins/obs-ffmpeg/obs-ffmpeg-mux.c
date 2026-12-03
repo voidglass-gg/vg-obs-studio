@@ -95,8 +95,54 @@ static void voidglass_log(struct ffmpeg_muxer *stream, const char *event, const 
 	obs_data_release(fields);
 }
 
-static void voidglass_stderr_line(struct ffmpeg_muxer *stream, const char *line)
+static void terminal_scope(const struct ffmpeg_muxer *stream, uint8_t scope[40])
 {
+	memcpy(scope, stream->proof_session, 16);
+	memcpy(scope + 16, stream->proof_epoch, 16);
+	vg_terminal_write(scope + 32, 4, stream->proof_output);
+	vg_terminal_write(scope + 36, 4, stream->proof_generation);
+}
+
+static bool terminal_line(struct ffmpeg_muxer *stream, const char *line, bool complete)
+{
+	if (!stream->terminal_ack) return false;
+	char fence[75];
+	snprintf(fence, sizeof(fence), "VGCE1 %s", stream->file_opened_event_name);
+	const size_t n = strlen(line), f = strlen(fence);
+	/* A fence stuck to the data line means its mandatory LF was missing. */
+	if (n >= f && !strcmp(line + n - f, fence)) {
+		if (n != f || !complete || stream->terminal_fenced) stream->terminal_fault = true;
+		stream->terminal_fenced = true;
+		struct vg_terminal t;
+		uint8_t scope[40];
+		terminal_scope(stream, scope);
+		bool valid = !stream->terminal_fault && stream->terminal_seen &&
+			     vg_terminal_decode(stream->terminal_text, &t) && !memcmp(t.scope, scope, 40);
+		if (valid && t.media_state == VG_MEDIA_FINALIZED)
+			valid = os_atomic_load_bool(&stream->terminal_for_stop) &&
+				t.packets == stream->association_packets && dstr_is_empty(&stream->helper_error) &&
+				WaitForSingleObject(stream->file_opened_event, 0) == WAIT_OBJECT_0;
+		stream->terminal_media_ok = valid && t.media_state == VG_MEDIA_FINALIZED;
+		if (stream->terminal_observer)
+			stream->terminal_observer(stream->packet_observer_data, valid ? stream->terminal_text : NULL);
+		SetEvent(stream->terminal_ack);
+		return true;
+	}
+	if (!strncmp(line, "VGCT", 4)) {
+		struct vg_terminal t;
+		if (!complete || stream->terminal_seen || !vg_terminal_decode(line, &t))
+			stream->terminal_fault = true;
+		else
+			memcpy(stream->terminal_text, line, VG_TERMINAL_TEXT + 1);
+		stream->terminal_seen = true;
+		return true;
+	}
+	return false;
+}
+
+static void voidglass_stderr_line(struct ffmpeg_muxer *stream, const char *line, bool complete)
+{
+	if (terminal_line(stream, line, complete)) return;
 	static const char prefix[] = "voidglass mux error: ";
 	if (strcmp(line, "exclusive file closed") == 0)
 		stream->helper_closed_file = true;
@@ -111,25 +157,28 @@ static void *voidglass_drain_stderr(void *data)
 	uint8_t buffer[1024];
 	char line[2048];
 	size_t size, used = 0;
+	bool malformed = false;
 
 	while ((size = os_process_pipe_read_err(stream->pipe, buffer, sizeof(buffer))) != 0) {
 		for (size_t i = 0; i < size; i++) {
-			if (buffer[i] == '\r')
-				continue;
 			if (buffer[i] == '\n') {
+				if (used && line[used - 1] == '\r') --used;
 				if (used) {
 					line[used] = 0;
-					voidglass_stderr_line(stream, line);
-					used = 0;
+					voidglass_stderr_line(stream, line, !malformed);
 				}
-			} else if (used < sizeof(line) - 1) {
+				used = 0;
+				malformed = false;
+			} else if (!buffer[i] || used == sizeof(line) - 1) {
+				malformed = true;
+			} else {
 				line[used++] = (char)buffer[i];
 			}
 		}
 	}
 	if (used) {
 		line[used] = 0;
-		voidglass_stderr_line(stream, line);
+		voidglass_stderr_line(stream, line, false);
 	}
 	voidglass_log(stream, "output.stderr.drained", NULL, 0);
 	return NULL;
@@ -175,6 +224,7 @@ static void voidglass_set_packet_observer(void *data, calldata_t *cd)
 		stream->packet_observer =
 			(void (*)(void *, const struct encoder_packet *))calldata_ptr(cd, "callback");
 		stream->packet_observer_data = calldata_ptr(cd, "param");
+		stream->terminal_observer = (void (*)(void *, const char *))calldata_ptr(cd, "terminal");
 	}
 	pthread_mutex_unlock(&stream->observer_mutex);
 }
@@ -204,6 +254,7 @@ static void ffmpeg_mux_destroy(void *data)
 		if (stream->pipe)
 			voidglass_finish_helper(stream);
 		os_process_args_destroy(stream->prepared_args);
+		if (stream->terminal_ack) CloseHandle(stream->terminal_ack);
 		CloseHandle(stream->file_opened_event);
 		pthread_mutex_destroy(&stream->observer_mutex);
 		bfree(stream->file_opened_event_name);
@@ -335,6 +386,15 @@ observation_configured:;
 
 		stream->file_opened_event = event;
 		stream->file_opened_event_name = name;
+		if (stream->temporal_frequency && obs_data_get_bool(settings, "voidglass_temporal_seal")) {
+			char ack_name[75];
+			snprintf(ack_name, sizeof(ack_name), "%s.vgct1", name);
+			stream->terminal_ack = CreateEventA(NULL, TRUE, FALSE, ack_name);
+			if (stream->terminal_ack && GetLastError() == ERROR_ALREADY_EXISTS) {
+				CloseHandle(stream->terminal_ack);
+				stream->terminal_ack = NULL;
+			}
+		}
 		dstr_copy(&stream->voidglass_log_context, obs_data_get_string(settings, "voidglass_log_context"));
 		proc_handler_add(ph, "void voidglass_preflight_command(out bool fits, out int units)",
 				 voidglass_preflight_command, stream);
@@ -563,6 +623,14 @@ static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **
 			os_process_args_add_arg(*args, stream->temporal_only && !stream->proof_diagnostics ?
 						      "--vg-temporal-only" : "--vg-temporal");
 			os_process_args_add_argf(*args, "%" PRIu64, stream->temporal_frequency);
+			if (stream->terminal_ack) {
+				uint8_t scope[40]; char hex[81];
+				terminal_scope(stream, scope);
+				vg_terminal_hex(hex, scope, 40);
+				os_process_args_add_arg(*args, "--vg-seal-v1");
+				os_process_args_add_arg(*args, hex);
+				os_process_args_add_argf(*args, "%lu", GetCurrentProcessId());
+			}
 		}
 	} else if (stream->mux_identity_enabled) {
 		os_process_args_add_arg(*args, "--vg-proof");
@@ -1044,13 +1112,15 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 					.pts = (int64_t)stream->association_packets,
 					.type = FFM_PACKET_ASSOCIATION_END,
 				};
+				os_atomic_set_bool(&stream->terminal_for_stop, true);
 				if (os_process_pipe_write(stream->pipe, (const uint8_t *)&end, sizeof(end)) != sizeof(end))
 					code = OBS_OUTPUT_ENCODE_ERROR;
 			}
 			ret = voidglass_finish_helper(stream);
 			const bool opened = WaitForSingleObject(stream->file_opened_event, 0) == WAIT_OBJECT_0;
 			if (code || ret != FFM_SUCCESS || !dstr_is_empty(&stream->helper_error) ||
-			    !opened || !stream->helper_closed_file) {
+			    !opened || !stream->helper_closed_file ||
+			    (stream->terminal_ack && stream->temporal_frequency && !stream->terminal_media_ok)) {
 				if (dstr_is_empty(&stream->helper_error)) {
 					if (stream->audio_only && !stream->sent_headers && !opened && !code && ret == FFM_ERROR)
 						dstr_copy(&stream->helper_error, "MKA stopped before its first media packet");
