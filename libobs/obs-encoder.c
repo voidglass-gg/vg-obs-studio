@@ -18,6 +18,7 @@
 #include "obs.h"
 #include "obs-internal.h"
 #include "obs-temporal-history.h"
+#include "obs-video-resume.h"
 #include "util/util_uint64.h"
 #include <limits.h>
 
@@ -445,7 +446,12 @@ static void add_connection(struct obs_encoder *encoder)
 		struct video_scale_info info = {0};
 		get_video_info(encoder, &info);
 
-		if (gpu_encode_available(encoder)) {
+		const bool texture = gpu_encode_available(encoder);
+		pthread_mutex_lock(&encoder->pause.mutex);
+		encoder->pause.divided_raw_gate_period = obs_divided_raw_gate_period(
+			texture, video_output_get_frame_time(encoder->media), encoder->frame_rate_divisor);
+		pthread_mutex_unlock(&encoder->pause.mutex);
+		if (texture) {
 			start_gpu_encode(encoder);
 		} else {
 			start_raw_video(encoder->media, &info, encoder->frame_rate_divisor, receive_video, encoder);

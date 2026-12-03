@@ -23,6 +23,7 @@
 #include "obs.h"
 #include "obs-internal.h"
 #include "obs-av1.h"
+#include "obs-video-resume.h"
 
 #include <caption/caption.h>
 #include <caption/mpeg.h>
@@ -717,8 +718,10 @@ static bool obs_encoded_output_pause(obs_output_t *output, bool pause, uint64_t 
 	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++)
 		aenc[i] = output->audio_encoders[i];
 
+	unsigned video_tracks = 0;
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		if (venc[i]) {
+			++video_tracks;
 			pthread_mutex_lock(&venc[i]->pause.mutex);
 		}
 	}
@@ -734,7 +737,11 @@ static bool obs_encoded_output_pause(obs_output_t *output, bool pause, uint64_t 
 	if (!get_first_video_encoder_index(output, &first_venc_index))
 		goto fail;
 
-	closest_v_ts = get_closest_v_ts(&venc[first_venc_index]->pause);
+	struct pause_data *video_gate = &venc[first_venc_index]->pause;
+	closest_v_ts = get_closest_v_ts(video_gate);
+	if (!obs_select_resume_gate(pause, video_tracks, video_gate->last_video_ts, video_gate->divided_raw_gate_period,
+				    &closest_v_ts))
+		goto fail;
 
 	if (pause) {
 		for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {

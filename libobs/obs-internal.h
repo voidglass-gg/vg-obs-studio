@@ -1193,6 +1193,7 @@ struct pause_data {
 	unsigned temporal_users;
 	volatile long temporal_published;
 	uint64_t last_video_ts;
+	uint64_t divided_raw_gate_period;
 	uint64_t ts_start;
 	uint64_t ts_end;
 	uint64_t ts_offset;

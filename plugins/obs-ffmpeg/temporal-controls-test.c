@@ -1,4 +1,5 @@
 #include "obs-temporal-history.h"
+#include "obs-video-resume.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <inttypes.h>
@@ -10,6 +11,32 @@
 
 int main(void)
 {
+	const uint64_t grid = obs_divided_raw_gate_period(false, 33333333, 2);
+	CHECK(grid == 66666666);
+	/* Two independent IPC recordings failed at these exact half-grid
+	 * targets. The native equality predicate cannot see either timestamp. */
+	const uint64_t first_inputs[] = {19909678020617, 20203173564518};
+	const uint64_t planned[] = {19912778020586, 20206273564487};
+	for (size_t i = 0; i < sizeof(planned) / sizeof(*planned); ++i) {
+		uint64_t t = planned[i];
+		CHECK((t - first_inputs[i]) % grid == 33333333);
+		CHECK(obs_select_resume_gate(false, 1, first_inputs[i], grid, &t));
+		CHECK(t == planned[i] + 33333333 && (t - first_inputs[i]) % grid == 0);
+		uint64_t aligned = t;
+		CHECK(obs_select_resume_gate(false, 1, first_inputs[i], grid, &t) && t == aligned);
+		t = planned[i];
+		CHECK(obs_select_resume_gate(true, 1, first_inputs[i], grid, &t) && t == planned[i]);
+		CHECK(obs_select_resume_gate(false, 2, first_inputs[i], grid, &t) && t == planned[i]);
+		CHECK(obs_select_resume_gate(false, 1, 0, grid, &t) && t == planned[i]);
+		CHECK(obs_select_resume_gate(false, 1, first_inputs[i], obs_divided_raw_gate_period(true, 33333333, 2), &t)
+		      && t == planned[i]);
+		CHECK(obs_select_resume_gate(false, 1, first_inputs[i], obs_divided_raw_gate_period(false, 33333333, 1), &t)
+		      && t == planned[i]);
+	}
+	uint64_t overflow = UINT64_MAX - 1;
+	CHECK(!obs_select_resume_gate(false, 1, UINT64_MAX - 2, 4, &overflow) && overflow == UINT64_MAX - 1);
+	CHECK(!obs_select_resume_gate(false, 1, UINT64_MAX, 4, &overflow) && overflow == UINT64_MAX - 1);
+	CHECK(obs_divided_raw_gate_period(false, UINT64_MAX, 2) == 0);
 	struct obs_temporal_history shared = {.awaiting_input = true};
 	struct obs_temporal_history other = {.awaiting_input = true};
 	struct vg_temporal_control rows[OBS_TEMPORAL_CAPACITY + 1];
