@@ -608,7 +608,20 @@ static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **
 		num_tracks++;
 	}
 
-	char *exe = os_get_executable_path_ptr(FFMPEG_MUX);
+	/* Keep the reduced Matroska writer private to the qualified local helper.
+	 * Preflight and launch must use the same path for the Windows command budget. */
+	char *exe = NULL;
+#ifdef _WIN32
+	if (stream->temporal_only && stream->temporal_frequency) {
+		exe = os_get_executable_path_ptr("vg-time/bin/" FFMPEG_MUX);
+		if (!os_file_exists(exe)) {
+			bfree(exe);
+			exe = NULL;
+		}
+	}
+#endif
+	if (!exe)
+		exe = os_get_executable_path_ptr(FFMPEG_MUX);
 	*args = os_process_args_create(exe);
 	bfree(exe);
 
