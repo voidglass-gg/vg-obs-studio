@@ -25,6 +25,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "ffmpeg-mux.h"
+#include "mux-pcm.h"
+#include "mux-receipt.h"
+#include "mux-temporal-control.h"
+#ifdef VG_NATIVE_TEMPORAL
+#include "mux-media-guard.h"
+#define VG_TERMINAL_HELPER
+#include "mux-terminal.h"
+#endif
 
 #include <util/threading.h>
 #include <util/platform.h>
@@ -98,6 +106,17 @@ struct main_params {
 	char *acodec;
 	char *muxer_settings;
 	const char *file_open_event;
+	bool proof;
+	bool association;
+	bool pcm_provenance;
+	bool proof_diagnostics;
+	uint64_t temporal_frequency;
+	bool temporal_only;
+#ifdef VG_NATIVE_TEMPORAL
+	bool seal;
+	uint32_t parent_pid;
+	uint8_t scope[40];
+#endif
 	int codec_tag;
 };
 
@@ -150,7 +169,13 @@ struct ffmpeg_mux {
 	struct header *audio_header;
 	int num_audio_streams;
 	bool initialized;
+	struct vg_mux_proof first_proof;
+	uint64_t proof_received;
+	struct vg_mux_receipt receipt;
 	struct io_buffer io;
+#ifdef VG_NATIVE_TEMPORAL
+	struct vg_media_guard *guard;
+#endif
 };
 
 #define SRT_PROTO "srt"
@@ -203,13 +228,17 @@ static void free_avformat(struct ffmpeg_mux *ffm)
 	ffm->num_audio_streams = 0;
 }
 
-static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm)
+static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 {
-	const bool exclusive = ffm->params.file_open_event != NULL;
+	const bool strict = ffm->params.proof || ffm->params.association || ffm->params.file_open_event != NULL;
 	bool success = true;
+#ifdef VG_NATIVE_TEMPORAL
+	struct vg_seal_media facts = {0};
+	vg_guard_begin_trailer(ffm->guard);
+#endif
 	if (ffm->initialized) {
 		const int ret = av_write_trailer(ffm->output);
-		if (exclusive) {
+		if (strict || ffm->io.active) {
 			if (ret < 0) {
 				fprintf(stderr, "voidglass mux error: write trailer: %s\n", av_err2str(ret));
 				success = false;
@@ -234,7 +263,7 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm)
 		os_event_signal(ffm->io.new_data_available_event);
 		pthread_mutex_unlock(&ffm->io.data_mutex);
 		pthread_join(ffm->io.io_thread, NULL);
-		if (exclusive && os_atomic_load_bool(&ffm->io.output_error))
+		if (os_atomic_load_bool(&ffm->io.output_error))
 			success = false;
 
 		// Cleanup everything else
@@ -246,6 +275,11 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm)
 		deque_free(&ffm->io.data);
 	}
 
+#ifdef VG_NATIVE_TEMPORAL
+	if (ffm->params.seal && vg_guard_close_writer(ffm->guard, &facts) < 0)
+		success = false;
+	const bool physical = success && ffm->initialized && input_complete;
+#endif
 	free_avformat(ffm);
 
 	header_free(&ffm->video_header);
@@ -266,6 +300,45 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm)
 
 	av_packet_free(&ffm->packet);
 
+	bool associated = true;
+	if (ffm->params.association) {
+		associated = vg_mux_receipt_finish(&ffm->receipt, input_complete && success);
+		if (!ffm->params.temporal_only)
+			success = associated;
+	}
+#ifdef VG_NATIVE_TEMPORAL
+	if (ffm->params.seal) {
+		struct vg_mux_geometry *g = &ffm->receipt.geometry;
+		struct vg_seal_result result = {0};
+		facts.units = ffm->proof_received;
+		facts.shift_start = g->shift_start;
+		facts.shift_end = g->shift_end;
+		facts.shift_delta = g->shift_delta;
+		const char *why = vg_guard_index_failure(ffm->guard);
+		if (g->index) {
+			if (!associated)
+				vg_index_invalid(g->index);
+			if (why)
+				vg_index_reject_seal(g->index, why);
+			vg_index_writer_cost(g->index, g->elapsed_ns, g->longest_ns, g->masters);
+			vg_index_finish_guarded(g->index, &facts, physical, &result);
+		}
+		result.media_bytes = facts.media_bytes;
+		vg_terminal_publish(ffm->params.file_open_event, ffm->params.parent_pid, ffm->params.scope,
+				    physical ? VG_MEDIA_FINALIZED : VG_MEDIA_FAILED, facts.units, &result,
+				    physical ? why : "media_finalization_failed");
+		vg_index_release(g->index);
+		vg_guard_release(ffm->guard);
+	} else if (ffm->receipt.geometry.index) {
+		int64_t bytes = os_get_file_size(ffm->params.file);
+		if (!associated)
+			vg_index_invalid(ffm->receipt.geometry.index);
+		struct vg_mux_geometry *g = &ffm->receipt.geometry;
+		vg_index_writer_cost(g->index, g->elapsed_ns, g->longest_ns, g->masters);
+		vg_index_close(ffm->receipt.geometry.index, bytes >= 0 ? (uint64_t)bytes : 0, ffm->proof_received,
+			       input_complete && success && bytes >= 0);
+	}
+#endif
 	memset(ffm, 0, sizeof(*ffm));
 	return success;
 }
@@ -431,6 +504,50 @@ static bool init_params(int *argc, char ***argv, struct main_params *params, str
 	av_log_set_callback(ffmpeg_log_callback);
 
 	get_opt_str(argc, argv, &params->muxer_settings, "muxer settings");
+	if (*argc > 0 && (!strcmp(**argv, "--vg-proof") || !strcmp(**argv, "--vg-association") ||
+			  !strcmp(**argv, "--vg-association-v2"))) {
+		params->proof = !strcmp(**argv, "--vg-proof");
+		params->association = !params->proof;
+		params->pcm_provenance = !strcmp(**argv, "--vg-association-v2");
+		(*argc)--;
+		(*argv)++;
+	}
+	params->proof_diagnostics = params->proof;
+	if (params->association && *argc > 0 && !strcmp(**argv, "--vg-proof-diagnostics")) {
+		params->proof_diagnostics = true;
+		(*argc)--;
+		(*argv)++;
+	}
+	if (*argc > 0 && (!strcmp(**argv, "--vg-temporal") || !strcmp(**argv, "--vg-temporal-only"))) {
+		if (*argc < 3 || !params->pcm_provenance)
+			return false;
+		const char *frequency = (*argv)[1];
+		char *end;
+		errno = 0;
+		unsigned long long hz = strtoull(frequency, &end, 10);
+		if (*frequency < '0' || *frequency > '9' || *end || !hz || errno == ERANGE)
+			return false;
+		params->temporal_frequency = hz;
+		params->temporal_only = !strcmp(**argv, "--vg-temporal-only");
+		*argc -= 2;
+		*argv += 2;
+	}
+#ifdef VG_NATIVE_TEMPORAL
+	if (*argc > 0 && !strcmp(**argv, "--vg-seal-v1")) {
+		if (*argc != 4 || !params->temporal_frequency || !vg_terminal_scope_decode((*argv)[1], params->scope))
+			return false;
+		char *end;
+		const char *text = (*argv)[2];
+		errno = 0;
+		unsigned long long pid = strtoull(text, &end, 10);
+		if (*text < '0' || *text > '9' || *end || !pid || pid > UINT32_MAX || errno == ERANGE)
+			return false;
+		params->parent_pid = (uint32_t)pid;
+		params->seal = true;
+		*argc -= 3;
+		*argv += 3;
+	}
+#endif
 	if (*argc > 0)
 		params->file_open_event = **argv;
 
@@ -640,13 +757,17 @@ static size_t safe_read(void *vdata, size_t size)
 	return read_size;
 }
 
-static bool ffmpeg_mux_get_header(struct ffmpeg_mux *ffm)
+static bool ffmpeg_mux_get_header(struct ffmpeg_mux *ffm, enum ffm_packet_type type, uint32_t index)
 {
 	struct ffm_packet_info info = {0};
 
 	bool success = safe_read(&info, sizeof(info)) == sizeof(info);
+	if (success && (info.type != type || info.index != index || info.size > INT_MAX))
+		return false;
 	if (success) {
 		uint8_t *data = malloc(info.size);
+		if (info.size && !data)
+			return false;
 
 		if (safe_read(data, info.size) == info.size) {
 			ffmpeg_mux_header(ffm, data, &info);
@@ -663,13 +784,13 @@ static bool ffmpeg_mux_get_header(struct ffmpeg_mux *ffm)
 static inline bool ffmpeg_mux_get_extra_data(struct ffmpeg_mux *ffm)
 {
 	if (ffm->params.has_video) {
-		if (!ffmpeg_mux_get_header(ffm)) {
+		if (!ffmpeg_mux_get_header(ffm, FFM_PACKET_VIDEO, 0)) {
 			return false;
 		}
 	}
 
 	for (int i = 0; i < ffm->params.tracks; i++) {
-		if (!ffmpeg_mux_get_header(ffm)) {
+		if (!ffmpeg_mux_get_header(ffm, FFM_PACKET_AUDIO, (uint32_t)i)) {
 			return false;
 		}
 	}
@@ -683,6 +804,26 @@ static inline bool ffmpeg_mux_get_extra_data(struct ffmpeg_mux *ffm)
 
 #define CHUNK_SIZE 1048576
 
+static bool file_operation_ok(struct ffmpeg_mux *ffm, bool success, const char *operation)
+{
+	if (success && !ferror(ffm->io.output_file))
+		return true;
+
+	/* A reposition can return success even when its implicit flush set the stream's error flag. */
+	const char *error = success ? "buffered output stream error" : strerror(errno ? errno : EIO);
+	fprintf(stderr, "voidglass mux error: %s '%s': %s\n", operation, ffm->params.printable_file.array, error);
+	return false;
+}
+
+static void fail_file_output(struct io_buffer *io)
+{
+	/* Keep the failure until the producer has joined the I/O thread and checked finalization. */
+	pthread_mutex_lock(&io->data_mutex);
+	os_atomic_set_bool(&io->output_error, true);
+	os_event_signal(io->buffer_space_available_event);
+	pthread_mutex_unlock(&io->data_mutex);
+}
+
 static void *ffmpeg_mux_io_thread(void *data)
 {
 	struct ffmpeg_mux *ffm = data;
@@ -690,7 +831,6 @@ static void *ffmpeg_mux_io_thread(void *data)
 	// Chunk collects the writes into a larger batch
 	size_t chunk_used = 0;
 
-	const bool exclusive = ffm->params.file_open_event != NULL;
 	unsigned char *chunk = malloc(CHUNK_SIZE);
 	if (!chunk) {
 		fprintf(stderr, "voidglass mux error: allocate output buffer\n");
@@ -786,10 +926,9 @@ static void *ffmpeg_mux_io_thread(void *data)
 
 			// Seek if we need to
 			if (want_seek) {
-				if (os_fseeki64(ffm->io.output_file, next_seek_position, SEEK_SET) != 0 && exclusive) {
-					fprintf(stderr, "voidglass mux error: seek: %s\n", strerror(errno));
+				const int seek = os_fseeki64(ffm->io.output_file, next_seek_position, SEEK_SET);
+				if (!file_operation_ok(ffm, seek == 0, "seek"))
 					goto error;
-				}
 
 				// Update the next virtual position, making sure to take
 				// into account the size of the chunk we're about to write.
@@ -799,11 +938,9 @@ static void *ffmpeg_mux_io_thread(void *data)
 			}
 
 			// Write the current chunk to the output file
-			if (fwrite(chunk, chunk_used, 1, ffm->io.output_file) != 1) {
-				fprintf(stderr, "voidglass mux error: write '%s': %s\n", ffm->params.printable_file.array,
-					strerror(errno));
+			const size_t written = fwrite(chunk, 1, chunk_used, ffm->io.output_file);
+			if (!file_operation_ok(ffm, written == chunk_used, "write"))
 				goto error;
-			}
 
 			chunk_used = 0;
 			force_flush_chunk = false;
@@ -814,22 +951,18 @@ static void *ffmpeg_mux_io_thread(void *data)
 			break;
 	}
 
-	if (exclusive && fflush(ffm->io.output_file) != 0) {
-		fprintf(stderr, "voidglass mux error: flush file: %s\n", strerror(errno));
+	if (!file_operation_ok(ffm, fflush(ffm->io.output_file) == 0, "flush file"))
 		goto error;
-	}
 	goto close_file;
 
 error:
-	pthread_mutex_lock(&ffm->io.data_mutex);
-	os_atomic_set_bool(&ffm->io.output_error, true);
-	os_event_signal(ffm->io.buffer_space_available_event);
-	pthread_mutex_unlock(&ffm->io.data_mutex);
+	fail_file_output(&ffm->io);
 close_file:
 	free(chunk);
-	if (fclose(ffm->io.output_file) != 0 && exclusive) {
-		fprintf(stderr, "voidglass mux error: close file: %s\n", strerror(errno));
-		os_atomic_set_bool(&ffm->io.output_error, true);
+	if (fclose(ffm->io.output_file) != 0 && !os_atomic_load_bool(&ffm->io.output_error)) {
+		fprintf(stderr, "voidglass mux error: close file '%s': %s\n", ffm->params.printable_file.array,
+			strerror(errno ? errno : EIO));
+		fail_file_output(&ffm->io);
 	}
 	return NULL;
 }
@@ -839,11 +972,13 @@ static int64_t ffmpeg_mux_seek_av_buffer(void *opaque, int64_t offset, int whenc
 	struct ffmpeg_mux *ffm = opaque;
 
 	// If the output thread failed, signal that back up the stack
-	if (os_atomic_load_bool(&ffm->io.output_error))
-		return -1;
+	pthread_mutex_lock(&ffm->io.data_mutex);
+	if (os_atomic_load_bool(&ffm->io.output_error)) {
+		pthread_mutex_unlock(&ffm->io.data_mutex);
+		return AVERROR(EIO);
+	}
 
 	// Update where the next write should go
-	pthread_mutex_lock(&ffm->io.data_mutex);
 	if (whence == SEEK_SET)
 		ffm->io.next_pos = offset;
 	else if (whence == SEEK_CUR)
@@ -965,6 +1100,20 @@ static inline int open_output_file(struct ffmpeg_mux *ffm)
 	}
 
 	if ((format->flags & AVFMT_NOFILE) == 0) {
+#ifdef VG_NATIVE_TEMPORAL
+		if (ffm->params.seal) {
+			ret = vg_guard_open(&ffm->guard, ffm->output, ffm->params.file);
+			if (ret < 0)
+				return FFM_ERROR;
+			HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, ffm->params.file_open_event);
+			bool signaled = event && SetEvent(event);
+			if (event)
+				CloseHandle(event);
+			if (!signaled)
+				return FFM_ERROR;
+			fprintf(stderr, "exclusive file opened\n");
+		} else
+#endif
 		if (!ffmpeg_mux_is_network(ffm)) {
 			// If not outputting to a network, write to a deque
 			// instead of relying on ffmpeg disk output. This hopefully
@@ -1059,6 +1208,13 @@ static int ffmpeg_mux_init_context(struct ffmpeg_mux *ffm)
 		fprintf(stderr, "Couldn't find an appropriate muxer for '%s'\n", ffm->params.printable_file.array);
 		return FFM_ERROR;
 	}
+	if ((ffm->params.proof || ffm->params.association) &&
+	    (is_network || strcmp(output_format->name, "matroska") != 0 ||
+	    (ffm->params.has_video && strcmp(ffm->params.vcodec, "h264") != 0) ||
+	    (ffm->params.tracks && strcmp(ffm->params.acodec, "aac") != 0))) {
+		fprintf(stderr, "voidglass mux error: association requires local H264/AAC Matroska\n");
+		return FFM_ERROR;
+	}
 
 #ifdef ENABLE_FFMPEG_MUX_DEBUG
 	printf("info: Output format name and long_name: %s, %s\n",
@@ -1074,6 +1230,30 @@ static int ffmpeg_mux_init_context(struct ffmpeg_mux *ffm)
 
 	if (!init_streams(ffm))
 		return FFM_ERROR;
+
+	ffm->receipt.pcm_provenance = ffm->params.pcm_provenance;
+	ffm->receipt.temporal_only = ffm->params.temporal_only;
+#ifdef VG_NATIVE_TEMPORAL
+	if (ffm->params.temporal_frequency) {
+		ffm->receipt.geometry.index = vg_index_create(ffm->params.file, ffm->params.temporal_frequency);
+		if (ffm->params.seal) {
+			ffm->receipt.geometry.seal = true;
+			vg_index_enable_seal(ffm->receipt.geometry.index);
+		}
+	}
+#endif
+	if (ffm->params.association) {
+		if (!ffm->params.file_open_event)
+			return FFM_ERROR;
+		if (!vg_mux_receipt_open(&ffm->receipt, ffm->output, ffm->params.file)) {
+			if (!ffm->params.temporal_only)
+				return FFM_ERROR;
+			ffm->receipt.failed = true;
+#ifdef VG_NATIVE_TEMPORAL
+			vg_index_invalid(ffm->receipt.geometry.index);
+#endif
+		}
+	}
 
 	return open_output_file(ffm);
 }
@@ -1103,7 +1283,7 @@ static int ffmpeg_mux_init(struct ffmpeg_mux *ffm, int argc, char *argv[])
 {
 	int ret = ffmpeg_mux_init_internal(ffm, argc, argv);
 	if (ret != FFM_SUCCESS) {
-		ffmpeg_mux_free(ffm);
+		ffmpeg_mux_free(ffm, false);
 		return ret;
 	}
 
@@ -1152,13 +1332,26 @@ static inline int64_t rescale_ts(struct ffmpeg_mux *ffm, AVRational codec_time_b
 				AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
 }
 
-static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struct ffm_packet_info *info)
+static bool accept_metadata_failure(struct ffmpeg_mux *ffm, const char *reason)
+{
+	fprintf(stderr, "%s: %s\n", ffm->params.temporal_only ? "voidglass temporal index" : "voidglass mux error", reason);
+	if (!ffm->params.temporal_only)
+		return false;
+	ffm->receipt.failed = true;
+#ifdef VG_NATIVE_TEMPORAL
+	vg_index_invalid(ffm->receipt.geometry.index);
+#endif
+	return true;
+}
+
+static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struct ffm_packet_info *info,
+				     const struct vg_mux_proof *proof, const uint8_t *pcm, size_t pcm_size)
 {
 	int idx = get_index(ffm, info);
 
 	/* The muxer might not support video/audio, or multiple audio tracks */
 	if (idx == -1) {
-		if (ffm->params.file_open_event) {
+		if (ffm->params.file_open_event || proof) {
 			fprintf(stderr, "voidglass mux error: packet has no muxed stream\n");
 			return false;
 		}
@@ -1176,10 +1369,51 @@ static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struc
 	if (info->keyframe)
 		ffm->packet->flags = AV_PKT_FLAG_KEY;
 
+	if (proof) {
+		const uint8_t *p = proof->bytes;
+		if (!(ffm->params.temporal_only && ffm->receipt.failed) &&
+		    ((info->type == FFM_PACKET_VIDEO && info->index != 0) ||
+		    !vg_valid_proof(proof, (uint32_t)idx + 1, info->type == FFM_PACKET_VIDEO) ||
+		    (ffm->proof_received && (memcmp(p + 4, ffm->first_proof.bytes + 4, 24) ||
+					 memcmp(p + 52, ffm->first_proof.bytes + 52, 16))))) {
+			if (!accept_metadata_failure(ffm, "inconsistent mux proof"))
+				return false;
+		}
+		if (ffm->params.association) {
+			if (!ffm->receipt.failed && pcm_size && !vg_valid_pcm(pcm, pcm_size, proof, (uint32_t)ffm->audio[info->index].sample_rate,
+						      (uint32_t)ffm->audio[info->index].frame_size)) {
+				if (!accept_metadata_failure(ffm, "inconsistent PCM provenance"))
+					return false;
+			}
+			if (!ffm->receipt.failed && !vg_mux_receipt_attach_pcm(&ffm->receipt, ffm->packet, proof, pcm, pcm_size)) {
+				if (!accept_metadata_failure(ffm, "cannot attach native unit identity"))
+					return false;
+			}
+		} else {
+			if (av_packet_get_side_data(ffm->packet, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL, NULL))
+				return false;
+			uint8_t *side = av_packet_new_side_data(ffm->packet, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL,
+								  8 + sizeof(proof->bytes));
+			if (!side)
+				return false;
+			AV_WB64(side, 1);
+			memcpy(side + 8, p, sizeof(proof->bytes));
+		}
+		if (ffm->proof_received++ == 0)
+			ffm->first_proof = *proof;
+		if (ffm->params.proof_diagnostics) {
+			char hex[VG_PROOF_SIZE * 2 + 1];
+			obs_mux_proof_hex(proof->bytes, sizeof(proof->bytes), hex);
+			AVRational tb = get_stream(ffm, idx)->time_base;
+			fprintf(stderr, "[VGQ1.receive] token=%s pts=%" PRId64 " dts=%" PRId64 " base=%d/%d\n",
+				hex, ffm->packet->pts, ffm->packet->dts, tb.num, tb.den);
+		}
+	}
+
 	int ret = av_interleaved_write_frame(ffm->output, ffm->packet);
 
 	/* Treat "Invalid data found when processing input" and "Invalid argument" as non-fatal */
-	if (!ffm->params.file_open_event && (ret == AVERROR_INVALIDDATA || ret == -EINVAL))
+	if (!ffm->params.file_open_event && !proof && (ret == AVERROR_INVALIDDATA || ret == -EINVAL))
 		return true;
 
 	if (ret < 0)
@@ -1201,19 +1435,18 @@ static inline bool read_change_file(struct ffmpeg_mux *ffm, uint32_t size, struc
 	fprintf(stderr, "info: New output file name: %s\n", filename->buf);
 #endif
 
-	int ret;
+	if (!ffmpeg_mux_free(ffm, true))
+		return false;
+
 	char *argv1_backup = argv[1];
 	argv[1] = (char *)filename->buf;
 
-	ffmpeg_mux_free(ffm);
-
-	ret = ffmpeg_mux_init(ffm, argc, argv);
+	const int ret = ffmpeg_mux_init(ffm, argc, argv);
+	argv[1] = argv1_backup;
 	if (ret != FFM_SUCCESS) {
 		fprintf(stderr, "Couldn't initialize muxer\n");
 		return false;
 	}
-
-	argv[1] = argv1_backup;
 
 	return true;
 }
@@ -1267,34 +1500,115 @@ int main(int argc, char *argv[])
 	}
 
 	const bool exclusive = ffm.params.file_open_event != NULL;
+	const bool association = ffm.params.association;
+	const bool expect_identity = ffm.params.proof || association;
+	const bool strict = exclusive || expect_identity;
+	bool local_file = ffm.io.active;
+	bool association_end = false;
 	while (!fail) {
 		size_t size = safe_read(&info, sizeof(info));
 		if (size != sizeof(info)) {
-			if (exclusive && (size != 0 || ferror(stdin))) {
+			if (strict && (size != 0 || ferror(stdin))) {
 				fprintf(stderr, "voidglass mux error: read media packet header\n");
+				fail = true;
+			}
+			if (association && !association_end && !fail) {
+				fputs("voidglass mux error: association input ended without a stop record\n", stderr);
 				fail = true;
 			}
 			break;
 		}
+		if (association_end) {
+			fputs("voidglass mux error: data after association stop record\n", stderr);
+			fail = true;
+			break;
+		}
+		if (info.type == FFM_PACKET_TEMPORAL_CONTROL) {
+			struct vg_temporal_control control;
+			if (!ffm.params.temporal_frequency || info.size != sizeof(control) ||
+			    safe_read(&control, sizeof(control)) != sizeof(control)) {
+				fputs("voidglass mux error: unreadable temporal control frame\n", stderr);
+				fail = true;
+				break;
+			}
+#ifdef VG_NATIVE_TEMPORAL
+			if (control.track != info.index || info.pts || info.dts || info.keyframe)
+				vg_index_invalid(ffm.receipt.geometry.index);
+			else
+				vg_index_control(ffm.receipt.geometry.index, &control);
+#endif
+			continue;
+		}
+		if (info.type == FFM_PACKET_ASSOCIATION_END) {
+			/* The stop record's PTS field counts complete media records on the pipe. */
+			association_end = association && !info.size && !info.index && !info.keyframe && !info.dts &&
+					  info.pts >= 0 && (uint64_t)info.pts == ffm.proof_received;
+			if (!association_end) {
+				fputs("voidglass mux error: invalid association stop record\n", stderr);
+				fail = true;
+			}
+			continue;
+		}
 		if (info.type == FFM_PACKET_CHANGE_FILE) {
-			if (exclusive) {
+			if (strict) {
 				fprintf(stderr, "voidglass mux error: unexpected output file change\n");
 				fail = true;
 			} else {
 				fail = !read_change_file(&ffm, info.size, &rb_filename, argc, argv);
+				local_file = local_file || ffm.io.active;
 			}
 			continue;
 		}
 
+		const bool tagged_video = info.type == FFM_PACKET_VIDEO_PROOF;
+		const bool tagged_pcm = info.type == FFM_PACKET_AUDIO_PCM_PROOF;
+		const bool tagged = tagged_video || tagged_pcm || info.type == FFM_PACKET_AUDIO_PROOF;
+		const bool plain_fallback = ffm.params.temporal_only && !tagged &&
+					    (info.type == FFM_PACKET_VIDEO || info.type == FFM_PACKET_AUDIO) &&
+					    info.size && info.size <= INT_MAX;
+		struct vg_mux_proof proof;
+		if ((!plain_fallback && expect_identity != tagged) || (tagged && (info.size == 0 || info.size > INT_MAX ||
+		    tagged_pcm != (ffm.params.pcm_provenance && !tagged_video) ||
+		    safe_read(proof.bytes, sizeof(proof.bytes)) != sizeof(proof.bytes)))) {
+			fprintf(stderr, "voidglass mux error: missing, truncated or unexpected proof\n");
+			fail = true;
+			break;
+		}
+		if (tagged)
+			info.type = tagged_video ? FFM_PACKET_VIDEO : FFM_PACKET_AUDIO;
+		uint8_t pcm[VG_PCM_MAX_SIZE];
+		size_t pcm_size = 0;
+		if (tagged_pcm) {
+			uint8_t length[4];
+			if (safe_read(length, sizeof(length)) == sizeof(length))
+				pcm_size = AV_RB32(length);
+			if (pcm_size < VG_PCM_HEADER_SIZE + VG_PCM_FRAGMENT_SIZE || pcm_size > sizeof(pcm) ||
+			    safe_read(pcm, pcm_size) != pcm_size) {
+				fputs("voidglass mux error: invalid or incomplete PCM provenance length\n", stderr);
+				fail = true;
+				break;
+			}
+		}
 		resize_buf_resize(&rb, info.size);
 		if (safe_read(rb.buf, info.size) == info.size) {
-			fail = !ffmpeg_mux_packet(&ffm, rb.buf, &info);
+			/* The producer still owns a valid encoded payload when its
+			 * per-unit temporal metadata is unavailable. STOP counts it. */
+			if (plain_fallback) {
+				if (!ffm.receipt.failed)
+					accept_metadata_failure(&ffm, "packet without native identity");
+				++ffm.proof_received;
+			}
+			fail = !ffmpeg_mux_packet(&ffm, rb.buf, &info, tagged ? &proof : NULL, pcm, pcm_size);
 		} else {
 			fprintf(stderr, "voidglass mux error: incomplete media packet\n");
 			fail = true;
 		}
 	}
-	const bool finalized = ffmpeg_mux_free(&ffm);
+	const uint64_t received = ffm.proof_received;
+	const bool diagnostics = ffm.params.proof_diagnostics;
+	const bool finalized = ffmpeg_mux_free(&ffm, !fail);
+	if (diagnostics)
+		fprintf(stderr, "[VGQ1.close] received=%" PRIu64 " finalized=%d\n", received, !fail && finalized);
 	if (exclusive && !fail && finalized)
 		fprintf(stderr, "exclusive file closed\n");
 	resize_buf_free(&rb);
@@ -1305,5 +1619,5 @@ int main(int argc, char *argv[])
 		free(argv[i]);
 	free(argv);
 #endif
-	return exclusive && (fail || !finalized) ? FFM_ERROR : FFM_SUCCESS;
+	return (strict || local_file) && (fail || !finalized) ? FFM_ERROR : FFM_SUCCESS;
 }

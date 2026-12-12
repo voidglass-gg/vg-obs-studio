@@ -3101,6 +3101,12 @@ void gs_duplicator_destroy(gs_duplicator_t *duplicator)
 	thread_graphics->exports.gs_duplicator_destroy(duplicator);
 }
 
+bool gs_duplicator_get_frame_info(gs_duplicator_t *duplicator, struct gs_monitor_info *info)
+{
+	return duplicator && info && thread_graphics && thread_graphics->exports.gs_duplicator_get_frame_info &&
+	       thread_graphics->exports.gs_duplicator_get_frame_info(duplicator, info);
+}
+
 bool gs_duplicator_update_frame(gs_duplicator_t *duplicator)
 {
 	if (!gs_valid_p("gs_duplicator_update_frame", duplicator))

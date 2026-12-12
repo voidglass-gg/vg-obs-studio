@@ -1,0 +1,89 @@
+--- a/libavformat/matroskaenc.c
++++ b/libavformat/matroskaenc.c
+@@ -217,6 +217,12 @@
+                                        uint64_t cluster, int64_t block_offset,
+                                        int64_t timestamp);
+ 
++/* Synchronous view of the serialized master, valid only during the call.
++ * ID zero denotes an actual media relocation after cluster emission. */
++typedef void (*VGMatroskaMasterObserver)(void *opaque, uint32_t id,
++                                        uint64_t cluster, int64_t outer,
++                                        int64_t data, const uint8_t *buf, int size);
++
+ typedef struct MatroskaMuxContext {
+     const AVClass      *class;
+     AVFormatContext    *ctx;
+@@ -241,6 +247,8 @@
+     VGMatroskaBlockObserver vg_block_observer;
+     void                   *vg_observer_opaque;
+     uint64_t                vg_cluster;
++    VGMatroskaMasterObserver vg_master_observer;
++    void                   *vg_master_opaque;
+ 
+     /* Used as temporary buffer to use the minimal amount of bytes
+      * to write the length field of EBML Masters.
+@@ -803,8 +811,16 @@
+     if (add_seekentry)
+         mkv_add_seekhead_entry(mkv, id, avio_tell(pb));
+ 
++    int64_t outer = mkv->vg_master_observer ? avio_tell(pb) : 0;
+     put_ebml_id(pb, id);
+     put_ebml_length(pb, size, length_size);
++    if (mkv->vg_master_observer && !pb->error && (id == MATROSKA_ID_CLUSTER ||
++        id == MATROSKA_ID_TRACKS || id == MATROSKA_ID_INFO)) {
++        /* Read both absolute positions from the actual output AVIOContext.
++         * The reserved Void and the emitted CRC occupy the same six bytes. */
++        mkv->vg_master_observer(mkv->vg_master_opaque, id, mkv->vg_cluster,
++                                outer, avio_tell(pb), buf, size);
++    }
+     if (mkv->write_crc) {
+         skip = 6; /* Skip reserved 6-byte long void element from the dynamic buffer. */
+         AV_WL32(crc, av_crc(av_crc_get_table(AV_CRC_32_IEEE_LE), UINT32_MAX, buf + skip, size - skip) ^ UINT32_MAX);
+@@ -841,6 +857,10 @@
+ 
+         put_ebml_id(pb, id);
+         put_ebml_length(pb, size, 0);
++        if (mkv->vg_master_observer && !pb->error &&
++            (id == MATROSKA_ID_TRACKS || id == MATROSKA_ID_INFO))
++            mkv->vg_master_observer(mkv->vg_master_opaque, id, 0,
++                                    elem->pos, avio_tell(pb), buf, size);
+         avio_write(pb, buf, size);
+ 
+         return 0;
+@@ -3246,6 +3266,9 @@
+                         ffio_free_dyn_buf(&cues);
+                         return ret;
+                     }
++                    if (mkv->vg_master_observer)
++                        mkv->vg_master_observer(mkv->vg_master_opaque, 0, 0,
++                                                0, 0, NULL, 0);
+                     endpos += offset;
+                 }
+                 if ((ret64 = avio_seek(pb, mkv->cues_pos, SEEK_SET)) < 0) {
+@@ -3596,6 +3619,26 @@
+     mkv = s->priv_data;
+     mkv->vg_block_observer = observer;
+     mkv->vg_observer_opaque = opaque;
++    return 0;
++}
++
++/* Register before header emission and after the v1 association observer. */
++int av_voidglass_set_matroska_master_observer_v2(AVFormatContext *s,
++                                                 VGMatroskaMasterObserver cb,
++                                                 void *opaque);
++int av_voidglass_set_matroska_master_observer_v2(AVFormatContext *s,
++                                                 VGMatroskaMasterObserver cb,
++                                                 void *opaque)
++{
++    MatroskaMuxContext *mkv;
++    if (!s || !s->oformat || s->oformat->priv_class != &matroska_webm_class ||
++        strcmp(s->oformat->name, "matroska") || !s->priv_data || !cb)
++        return AVERROR(EINVAL);
++    mkv = s->priv_data;
++    if (!mkv->vg_block_observer)
++        return AVERROR(EINVAL);
++    mkv->vg_master_observer = cb;
++    mkv->vg_master_opaque = opaque;
+     return 0;
+ }
+ #endif

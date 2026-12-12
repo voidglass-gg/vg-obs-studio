@@ -508,6 +508,12 @@ const struct video_output_info *video_output_get_info(const video_t *video)
 
 bool video_output_lock_frame(video_t *video, struct video_frame *frame, int count, uint64_t timestamp)
 {
+	return video_output_lock_frame_with_raster(video, frame, count, timestamp, 0);
+}
+
+bool video_output_lock_frame_with_raster(video_t *video, struct video_frame *frame, int count,
+					 uint64_t timestamp, uint64_t raster_timestamp)
+{
 	struct cached_frame_info *cfi;
 	bool locked;
 
@@ -531,6 +537,7 @@ bool video_output_lock_frame(video_t *video, struct video_frame *frame, int coun
 
 		cfi = &video->cache[video->last_added];
 		cfi->frame.timestamp = timestamp;
+		cfi->frame.raster_timestamp = raster_timestamp;
 		cfi->count = count;
 		cfi->skipped = 0;
 

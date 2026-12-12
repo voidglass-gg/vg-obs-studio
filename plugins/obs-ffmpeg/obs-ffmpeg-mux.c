@@ -15,6 +15,8 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 #include "ffmpeg-mux/ffmpeg-mux.h"
+#include "ffmpeg-mux/mux-pcm.h"
+#include "ffmpeg-mux/mux-temporal-control.h"
 #include "obs-ffmpeg-mux.h"
 #include "obs-ffmpeg-formats.h"
 
@@ -93,8 +95,60 @@ static void voidglass_log(struct ffmpeg_muxer *stream, const char *event, const 
 	obs_data_release(fields);
 }
 
-static void voidglass_stderr_line(struct ffmpeg_muxer *stream, const char *line)
+static void terminal_scope(const struct ffmpeg_muxer *stream, uint8_t scope[40])
 {
+	memcpy(scope, stream->proof_session, 16);
+	memcpy(scope + 16, stream->proof_epoch, 16);
+	vg_terminal_write(scope + 32, 4, stream->proof_output);
+	vg_terminal_write(scope + 36, 4, stream->proof_generation);
+}
+
+static bool terminal_line(struct ffmpeg_muxer *stream, const char *line, bool complete)
+{
+	if (!stream->terminal_ack) return false;
+	char fence[75];
+	snprintf(fence, sizeof(fence), "VGCE1 %s", stream->file_opened_event_name);
+	const size_t n = strlen(line), f = strlen(fence);
+	/* A fence stuck to the data line means its mandatory LF was missing. */
+	if (n >= f && !strcmp(line + n - f, fence)) {
+		if (n != f || !complete || stream->terminal_fenced) stream->terminal_fault = true;
+		stream->terminal_fenced = true;
+		/* The helper can cancel the grant under this same mutex while the
+		 * receipt is still in the pipe. A cancelled receipt stays invalid. */
+		DWORD lock = WaitForSingleObject(stream->terminal_commit, INFINITE);
+		const bool owned = lock == WAIT_OBJECT_0 || lock == WAIT_ABANDONED;
+		struct vg_terminal t;
+		uint8_t scope[40];
+		terminal_scope(stream, scope);
+		bool valid = lock == WAIT_OBJECT_0 && WaitForSingleObject(stream->terminal_ack, 0) == WAIT_TIMEOUT &&
+			     !stream->terminal_fault && stream->terminal_seen &&
+			     vg_terminal_decode(stream->terminal_text, &t) && !memcmp(t.scope, scope, 40);
+		if (valid && t.media_state == VG_MEDIA_FINALIZED)
+			valid = os_atomic_load_bool(&stream->terminal_for_stop) &&
+				t.packets == stream->association_packets && dstr_is_empty(&stream->helper_error) &&
+				WaitForSingleObject(stream->file_opened_event, 0) == WAIT_OBJECT_0;
+		stream->terminal_media_ok = valid && t.media_state == VG_MEDIA_FINALIZED;
+		if (stream->terminal_observer)
+			stream->terminal_observer(stream->packet_observer_data, valid ? stream->terminal_text : NULL);
+		SetEvent(stream->terminal_ack);
+		if (owned) ReleaseMutex(stream->terminal_commit);
+		return true;
+	}
+	if (!strncmp(line, "VGCT", 4)) {
+		struct vg_terminal t;
+		if (!complete || stream->terminal_seen || !vg_terminal_decode(line, &t))
+			stream->terminal_fault = true;
+		else
+			memcpy(stream->terminal_text, line, VG_TERMINAL_TEXT + 1);
+		stream->terminal_seen = true;
+		return true;
+	}
+	return false;
+}
+
+static void voidglass_stderr_line(struct ffmpeg_muxer *stream, const char *line, bool complete)
+{
+	if (terminal_line(stream, line, complete)) return;
 	static const char prefix[] = "voidglass mux error: ";
 	if (strcmp(line, "exclusive file closed") == 0)
 		stream->helper_closed_file = true;
@@ -109,26 +163,32 @@ static void *voidglass_drain_stderr(void *data)
 	uint8_t buffer[1024];
 	char line[2048];
 	size_t size, used = 0;
+	bool malformed = false;
 
 	while ((size = os_process_pipe_read_err(stream->pipe, buffer, sizeof(buffer))) != 0) {
 		for (size_t i = 0; i < size; i++) {
-			if (buffer[i] == '\r')
-				continue;
 			if (buffer[i] == '\n') {
+				if (used && line[used - 1] == '\r') --used;
 				if (used) {
 					line[used] = 0;
-					voidglass_stderr_line(stream, line);
-					used = 0;
+					voidglass_stderr_line(stream, line, !malformed);
 				}
-			} else if (used < sizeof(line) - 1) {
+				used = 0;
+				malformed = false;
+			} else if (!buffer[i] || used == sizeof(line) - 1) {
+				malformed = true;
+			} else {
 				line[used++] = (char)buffer[i];
 			}
 		}
 	}
 	if (used) {
 		line[used] = 0;
-		voidglass_stderr_line(stream, line);
+		voidglass_stderr_line(stream, line, false);
 	}
+	/* No further receipt can be consumed once this sole reader exits. */
+	if (stream->terminal_ack && !stream->terminal_fenced)
+		SetEvent(stream->terminal_ack);
 	voidglass_log(stream, "output.stderr.drained", NULL, 0);
 	return NULL;
 }
@@ -173,6 +233,7 @@ static void voidglass_set_packet_observer(void *data, calldata_t *cd)
 		stream->packet_observer =
 			(void (*)(void *, const struct encoder_packet *))calldata_ptr(cd, "callback");
 		stream->packet_observer_data = calldata_ptr(cd, "param");
+		stream->terminal_observer = (void (*)(void *, const char *))calldata_ptr(cd, "terminal");
 	}
 	pthread_mutex_unlock(&stream->observer_mutex);
 }
@@ -191,10 +252,19 @@ static void ffmpeg_mux_destroy(void *data)
 	deque_free(&stream->packets);
 
 #ifdef _WIN32
+	for (size_t i = 0; i < 1 + MAX_AUDIO_MIXES; i++) {
+		obs_encoder_t *encoder = stream->temporal_tracks[i].encoder;
+		if (encoder) {
+			obs_encoder_unsubscribe_temporal(encoder);
+			obs_encoder_release(encoder);
+		}
+	}
 	if (stream->file_opened_event) {
 		if (stream->pipe)
 			voidglass_finish_helper(stream);
 		os_process_args_destroy(stream->prepared_args);
+		if (stream->terminal_commit) CloseHandle(stream->terminal_commit);
+		if (stream->terminal_ack) CloseHandle(stream->terminal_ack);
 		CloseHandle(stream->file_opened_event);
 		pthread_mutex_destroy(&stream->observer_mutex);
 		bfree(stream->file_opened_event_name);
@@ -221,6 +291,40 @@ static void split_file_proc(void *data, calldata_t *cd)
 	os_atomic_set_bool(&stream->manual_split, true);
 }
 
+#ifdef _WIN32
+static bool proof_uuid(const char *text, uint8_t bytes[16])
+{
+	if (strlen(text) != 36)
+		return false;
+	bool nonzero = false;
+	size_t index = 0;
+	for (size_t i = 0; i < 36; ++i) {
+		if (i == 8 || i == 13 || i == 18 || i == 23) {
+			if (text[i] != '-')
+				return false;
+			continue;
+		}
+		const char c = text[i];
+		unsigned value;
+		if (c >= '0' && c <= '9')
+			value = c - '0';
+		else if (c >= 'a' && c <= 'f')
+			value = c - 'a' + 10;
+		else if (c >= 'A' && c <= 'F')
+			value = c - 'A' + 10;
+		else
+			return false;
+		if ((index & 1) == 0)
+			bytes[index / 2] = (uint8_t)(value << 4);
+		else
+			bytes[index / 2] |= (uint8_t)value;
+		nonzero |= value != 0;
+		++index;
+	}
+	return nonzero;
+}
+#endif
+
 static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 {
 	struct ffmpeg_muxer *stream = bzalloc(sizeof(*stream));
@@ -229,6 +333,47 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 
 	if (obs_output_get_flags(output) & OBS_OUTPUT_SERVICE)
 		stream->is_network = true;
+
+#ifdef _WIN32
+	if (obs_data_has_user_value(settings, "voidglass_proof_session")) {
+		const bool only = obs_data_get_bool(settings, "voidglass_temporal_only") &&
+				  obs_data_get_bool(settings, "voidglass_temporal_index") &&
+				  !obs_data_get_bool(settings, "voidglass_proof_diagnostics");
+		const long long id = obs_data_get_int(settings, "voidglass_proof_output");
+		const long long gen = obs_data_get_int(settings, "voidglass_proof_generation");
+		const char *session = obs_data_get_string(settings, "voidglass_proof_session");
+		const char *epoch = obs_data_get_string(settings, "voidglass_proof_epoch");
+		if (stream->is_network || (!stream->audio_only && !obs_data_get_bool(settings, "voidglass_exclusive")) ||
+		    id <= 0 || id > UINT32_MAX || gen <= 0 || gen > UINT32_MAX ||
+		    !proof_uuid(session, stream->proof_session) || !proof_uuid(epoch, stream->proof_epoch)) {
+			if (only) {
+				warn("native temporal index unavailable: no admitted mux scope");
+				goto observation_configured;
+			}
+			obs_output_set_last_error(output, "mux identity requires local exclusive output, UUID session/epoch and positive 32-bit output/generation IDs");
+			bfree(stream);
+			return NULL;
+		}
+		stream->mux_identity_enabled = true;
+		stream->association_receipt = obs_data_get_bool(settings, "voidglass_mux_association");
+		long long frequency = obs_data_get_int(settings, "voidglass_temporal_frequency");
+		if (stream->association_receipt && frequency > 0 && obs_data_get_bool(settings, "voidglass_temporal_index"))
+			stream->temporal_frequency = (uint64_t)frequency;
+		stream->temporal_only = only;
+		if (only && !stream->temporal_frequency) {
+			stream->mux_identity_enabled = stream->association_receipt = false;
+			warn("native temporal index unavailable: no admitted QPC frequency");
+		}
+		char measure[2] = {0};
+		stream->measure_temporal = stream->temporal_frequency &&
+			GetEnvironmentVariableA("VOIDGLASS_TEMPORAL_MEASURE", measure, sizeof(measure)) == 1 && measure[0] == '1';
+		stream->proof_diagnostics = !stream->association_receipt ||
+					    obs_data_get_bool(settings, "voidglass_proof_diagnostics");
+		stream->proof_output = (uint32_t)id;
+		stream->proof_generation = (uint32_t)gen;
+	}
+observation_configured:;
+#endif
 
 	signal_handler_t *sh = obs_output_get_signal_handler(output);
 	signal_handler_add(sh, "void file_changed(string next_file)");
@@ -251,6 +396,25 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 
 		stream->file_opened_event = event;
 		stream->file_opened_event_name = name;
+		if (stream->temporal_frequency && obs_data_get_bool(settings, "voidglass_temporal_seal")) {
+			char ack_name[75];
+			snprintf(ack_name, sizeof(ack_name), "%s.vgct1", name);
+			stream->terminal_ack = CreateEventA(NULL, TRUE, FALSE, ack_name);
+			if (stream->terminal_ack && GetLastError() == ERROR_ALREADY_EXISTS) {
+				CloseHandle(stream->terminal_ack);
+				stream->terminal_ack = NULL;
+			}
+			if (stream->terminal_ack) {
+				snprintf(ack_name, sizeof(ack_name), "%s.vgct1.commit", name);
+				stream->terminal_commit = CreateMutexA(NULL, FALSE, ack_name);
+				if (!stream->terminal_commit || GetLastError() == ERROR_ALREADY_EXISTS) {
+					if (stream->terminal_commit) CloseHandle(stream->terminal_commit);
+					stream->terminal_commit = NULL;
+					CloseHandle(stream->terminal_ack);
+					stream->terminal_ack = NULL;
+				}
+			}
+		}
 		dstr_copy(&stream->voidglass_log_context, obs_data_get_string(settings, "voidglass_log_context"));
 		proc_handler_add(ph, "void voidglass_preflight_command(out bool fits, out int units)",
 				 voidglass_preflight_command, stream);
@@ -444,7 +608,20 @@ static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **
 		num_tracks++;
 	}
 
-	char *exe = os_get_executable_path_ptr(FFMPEG_MUX);
+	/* Keep the reduced Matroska writer private to the qualified local helper.
+	 * Preflight and launch must use the same path for the Windows command budget. */
+	char *exe = NULL;
+#ifdef _WIN32
+	if (stream->temporal_only && stream->temporal_frequency) {
+		exe = os_get_executable_path_ptr("vg-time/bin/" FFMPEG_MUX);
+		if (!os_file_exists(exe)) {
+			bfree(exe);
+			exe = NULL;
+		}
+	}
+#endif
+	if (!exe)
+		exe = os_get_executable_path_ptr(FFMPEG_MUX);
 	*args = os_process_args_create(exe);
 	bfree(exe);
 
@@ -471,22 +648,79 @@ static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **
 	add_stream_key(*args, stream);
 	add_muxer_params(*args, stream);
 #ifdef _WIN32
+	if (stream->association_receipt) {
+		os_process_args_add_arg(*args, "--vg-association-v2");
+		if (stream->proof_diagnostics)
+			os_process_args_add_arg(*args, "--vg-proof-diagnostics");
+		if (stream->temporal_frequency) {
+			os_process_args_add_arg(*args, stream->temporal_only && !stream->proof_diagnostics ?
+						      "--vg-temporal-only" : "--vg-temporal");
+			os_process_args_add_argf(*args, "%" PRIu64, stream->temporal_frequency);
+			if (stream->terminal_ack) {
+				uint8_t scope[40]; char hex[81];
+				terminal_scope(stream, scope);
+				vg_terminal_hex(hex, scope, 40);
+				os_process_args_add_arg(*args, "--vg-seal-v1");
+				os_process_args_add_arg(*args, hex);
+				os_process_args_add_argf(*args, "%lu", GetCurrentProcessId());
+			}
+		}
+	} else if (stream->mux_identity_enabled) {
+		os_process_args_add_arg(*args, "--vg-proof");
+	}
 	if (stream->file_opened_event)
 		os_process_args_add_arg(*args, stream->file_opened_event_name);
 #endif
 }
 
 #ifdef _WIN32
+/* Keep the ordinary exclusive media arguments when an optional index does
+ * not cover this route. Explicit J5 receipt and proof requests stay strict. */
+static void disable_temporal_only(struct ffmpeg_muxer *stream, const char *why)
+{
+	warn("native temporal index unavailable: %s", why);
+	stream->mux_identity_enabled = stream->association_receipt = stream->temporal_only = false;
+	stream->temporal_frequency = 0;
+	os_process_args_destroy(stream->prepared_args);
+	stream->prepared_args = NULL;
+}
+
+static void check_temporal_profile(struct ffmpeg_muxer *stream, obs_data_t *settings)
+{
+	if (!stream->temporal_only || !stream->temporal_frequency)
+		return;
+	const char *ext = strrchr(obs_data_get_string(settings, "path"), '.');
+	bool supported = ext && (!astrcmpi(ext, ".mkv") || !astrcmpi(ext, ".mka")) &&
+			 !obs_data_get_bool(settings, "split_file");
+	obs_encoder_t *video = obs_output_get_video_encoder(stream->output);
+	const char *codec = video ? obs_encoder_get_codec(video) : NULL;
+	supported = supported && (!video || (codec && !strcmp(codec, "h264")));
+	for (size_t i = 0; supported && i < MAX_AUDIO_MIXES; ++i) {
+		obs_encoder_t *audio = obs_output_get_audio_encoder(stream->output, i);
+		codec = audio ? obs_encoder_get_codec(audio) : NULL;
+		supported = !audio || (codec && !strcmp(codec, "aac"));
+	}
+	if (!supported)
+		disable_temporal_only(stream, "output profile");
+}
+
 static void voidglass_preflight_command(void *data, calldata_t *cd)
 {
 	struct ffmpeg_muxer *stream = data;
 	pthread_mutex_lock(&stream->observer_mutex);
 	if (!stream->exclusive_started) {
 		obs_data_t *settings = obs_output_get_settings(stream->output);
+		check_temporal_profile(stream, settings);
 		os_process_args_t *args = NULL;
 		build_command_line(stream, &args, obs_data_get_string(settings, "path"));
+		size_t units = os_process_args_windows_command_line_size(args);
+		if (stream->temporal_only && (!units || units > OS_WINDOWS_COMMAND_LINE_LIMIT)) {
+			disable_temporal_only(stream, "helper command budget");
+			os_process_args_destroy(args);
+			build_command_line(stream, &args, obs_data_get_string(settings, "path"));
+			units = os_process_args_windows_command_line_size(args);
+		}
 		obs_data_release(settings);
-		const size_t units = os_process_args_windows_command_line_size(args);
 		const bool fits = units && units <= OS_WINDOWS_COMMAND_LINE_LIMIT;
 		calldata_set_int(cd, "units", (long long)units);
 		calldata_set_bool(cd, "fits", fits);
@@ -581,11 +815,154 @@ static inline void update_encoder_settings(struct ffmpeg_muxer *stream, const ch
 	}
 }
 
+#ifdef _WIN32
+static void subscribe_temporal(struct temporal_cursor *track, obs_encoder_t *encoder)
+{
+	if (!encoder)
+		return;
+	track->declared = true;
+	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
+	if (ref && obs_encoder_subscribe_temporal(ref, &track->cursor))
+		track->encoder = ref;
+	else
+		obs_encoder_release(ref);
+}
+
+struct temporal_pipe_record {
+	struct ffm_packet_info header;
+	struct vg_temporal_control control;
+};
+_Static_assert(sizeof(struct vg_temporal_control) == 40, "temporal pipe ABI");
+_Static_assert(sizeof(struct temporal_pipe_record) == sizeof(struct ffm_packet_info) + 40, "temporal framing");
+
+static size_t temporal_records(struct ffmpeg_muxer *stream, unsigned number, bool final,
+			       struct temporal_pipe_record *records)
+{
+	if (!number || number > 1 + MAX_AUDIO_MIXES)
+		return 0;
+	struct temporal_cursor *route = &stream->temporal_tracks[number - 1];
+	if (!route->declared)
+		return 0;
+	struct vg_temporal_control rows[OBS_TEMPORAL_CAPACITY + 4];
+	size_t count = 0;
+	if (route->encoder) {
+		bool read = obs_encoder_read_temporal(route->encoder, &route->cursor, rows, OBS_TEMPORAL_CAPACITY + 1,
+						      &count);
+		stream->temporal_busy += !read;
+		if (!read && final)
+			rows[count++] = (struct vg_temporal_control){.kind = VG_CONTROL_LOST};
+	} else if (!route->unavailable) {
+		rows[count++] = (struct vg_temporal_control){.kind = VG_CONTROL_LOST};
+		route->unavailable = true;
+	}
+	if (final) {
+		if (!route->begun && !count)
+			rows[count++] = (struct vg_temporal_control){.kind = VG_CONTROL_UNAVAILABLE};
+		/* Normalized QPC when this output closed delivery. It is not the
+		 * source timestamp of the last retained frame or sample. */
+		rows[count++] = (struct vg_temporal_control){.kind = VG_CONTROL_END, .native_ns = os_gettime_ns()};
+	}
+	if (!count)
+		return 0;
+	size_t used = 0;
+	for (size_t i = 0; i < count; ++i) {
+		struct vg_temporal_control row = rows[i];
+		if (row.kind == VG_CONTROL_BEGIN) {
+			if (route->begun)
+				continue; /* A second output subscribed to this encoder. */
+			route->begun = true;
+		}
+		row.track = number;
+		row.seq = ++route->emitted;
+		records[used++] = (struct temporal_pipe_record){
+			.header = {.size = sizeof(row), .index = number, .type = FFM_PACKET_TEMPORAL_CONTROL}, .control = row};
+	}
+	return used;
+}
+
+/* Prefix an existing packet header with any native changes. On the live path
+ * this uses exactly the same number of media pipe writes as association v2.
+ * The helper never waits for the auxiliary builder before reading that pipe. */
+static bool send_temporal(struct ffmpeg_muxer *stream, unsigned number, const struct ffm_packet_info *following)
+{
+	struct temporal_pipe_record records[OBS_TEMPORAL_CAPACITY + 5];
+	LARGE_INTEGER before, after;
+	if (stream->measure_temporal)
+		QueryPerformanceCounter(&before);
+	size_t count = temporal_records(stream, number, !following, records);
+	size_t bytes = count * sizeof(*records);
+	stream->temporal_bytes += bytes;
+	stream->temporal_reads++;
+	const uint8_t *wire = (const uint8_t *)records;
+	if (following) {
+		if (count)
+			memcpy(records + count, following, sizeof(*following));
+		else
+			wire = (const uint8_t *)following;
+		bytes += sizeof(*following);
+	}
+	if (stream->measure_temporal) {
+		QueryPerformanceCounter(&after);
+		stream->temporal_copy_ticks += after.QuadPart - before.QuadPart;
+		before = after;
+	}
+	bool ok = !bytes || os_process_pipe_write(stream->pipe, wire, bytes) == bytes;
+	if (stream->measure_temporal && count) {
+		QueryPerformanceCounter(&after);
+		uint64_t ticks = after.QuadPart - before.QuadPart;
+		stream->temporal_pipe_calls++;
+		stream->temporal_pipe_ticks += ticks;
+		if (ticks > stream->temporal_pipe_max)
+			stream->temporal_pipe_max = ticks;
+	}
+	return ok;
+}
+#endif
+
 static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_data_t *settings)
 {
 	const char *path = obs_data_get_string(settings, "path");
 
 	update_encoder_settings(stream, path);
+
+#ifdef _WIN32
+	check_temporal_profile(stream, settings);
+	if (stream->mux_identity_enabled) {
+		const char *ext = strrchr(path, '.');
+		if (!ext || (astrcmpi(ext, ".mkv") && astrcmpi(ext, ".mka"))) {
+			obs_output_set_last_error(stream->output, "mux identity requires a Matroska destination");
+			return false;
+		}
+		if (obs_data_get_bool(settings, "split_file")) {
+			obs_output_set_last_error(stream->output, "mux identity requires a separate helper for each generation");
+			return false;
+		}
+		obs_encoder_t *encoder = obs_output_get_video_encoder(stream->output);
+		bool bound = !encoder || obs_encoder_bind_mux_identity(encoder, stream->proof_session, stream->proof_epoch,
+								      stream->proof_diagnostics);
+		for (size_t i = 0; bound && i < MAX_AUDIO_MIXES; ++i) {
+			encoder = obs_output_get_audio_encoder(stream->output, i);
+			if (encoder) {
+				bound = obs_encoder_bind_mux_identity(encoder, stream->proof_session, stream->proof_epoch,
+								      stream->proof_diagnostics);
+				if (bound && stream->association_receipt && !obs_encoder_enable_pcm_provenance(encoder)) {
+					if (stream->temporal_only) {
+						stream->temporal_tracks[i + !stream->audio_only].pcm_pool_missing = true;
+						continue;
+					}
+					obs_output_set_last_error(stream->output, "cannot enable encoder PCM provenance");
+					return false;
+				}
+			}
+		}
+		if (!bound && stream->temporal_only) {
+			disable_temporal_only(stream, "shared encoder belongs to another clock scope");
+		} else if (!bound) {
+			obs_output_set_last_error(stream->output, "mux identity conflicts with the encoder session or clock epoch");
+			return false;
+		}
+	}
+#endif
 
 	if (!obs_output_can_begin_data_capture(stream->output, 0))
 		return false;
@@ -667,6 +1044,16 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 	os_atomic_set_bool(&stream->capturing, true);
 	os_atomic_set_bool(&stream->stopping, false);
 	stream->total_bytes = 0;
+#ifdef _WIN32
+	stream->association_packets = 0;
+	if (stream->temporal_frequency) {
+		if (!stream->audio_only)
+			subscribe_temporal(&stream->temporal_tracks[0], obs_output_get_video_encoder(stream->output));
+		for (size_t i = 0; i < MAX_AUDIO_MIXES; ++i)
+			subscribe_temporal(&stream->temporal_tracks[i + !stream->audio_only],
+					   obs_output_get_audio_encoder(stream->output, i));
+	}
+#endif
 	obs_output_begin_data_capture(stream->output, 0);
 
 	info("Writing file '%s'...", stream->path.array);
@@ -737,13 +1124,41 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 	if (active(stream)) {
 #ifdef _WIN32
 		if (stream->file_opened_event) {
+			if (stream->association_receipt && !code && stream->sent_headers) {
+				if (stream->temporal_frequency) {
+					for (unsigned track = 1; track <= 1 + MAX_AUDIO_MIXES; ++track) {
+						if (!send_temporal(stream, track, NULL)) {
+							code = OBS_OUTPUT_ENCODE_ERROR;
+							break;
+						}
+					}
+					if (stream->measure_temporal)
+						info("[VGCTRL.transport] output=%u generation=%u hz=%" PRIu64 " reads=%" PRIu64
+						     " busy=%" PRIu64 " bytes=%" PRIu64 " copy_ticks=%" PRIu64
+						     " control_writes=%" PRIu64 " pipe_ticks=%" PRIu64 " pipe_max_ticks=%" PRIu64,
+						     stream->proof_output, stream->proof_generation, stream->temporal_frequency,
+						     stream->temporal_reads, stream->temporal_busy, stream->temporal_bytes,
+						     stream->temporal_copy_ticks, stream->temporal_pipe_calls, stream->temporal_pipe_ticks,
+						     stream->temporal_pipe_max);
+				}
+				const struct ffm_packet_info end = {
+					.pts = (int64_t)stream->association_packets,
+					.type = FFM_PACKET_ASSOCIATION_END,
+				};
+				os_atomic_set_bool(&stream->terminal_for_stop, true);
+				if (os_process_pipe_write(stream->pipe, (const uint8_t *)&end, sizeof(end)) != sizeof(end))
+					code = OBS_OUTPUT_ENCODE_ERROR;
+			}
 			ret = voidglass_finish_helper(stream);
 			const bool opened = WaitForSingleObject(stream->file_opened_event, 0) == WAIT_OBJECT_0;
 			if (code || ret != FFM_SUCCESS || !dstr_is_empty(&stream->helper_error) ||
-			    !opened || !stream->helper_closed_file) {
+			    !opened || !stream->helper_closed_file ||
+			    (stream->terminal_ack && stream->temporal_frequency && !stream->terminal_media_ok)) {
 				if (dstr_is_empty(&stream->helper_error)) {
 					if (stream->audio_only && !stream->sent_headers && !opened && !code && ret == FFM_ERROR)
 						dstr_copy(&stream->helper_error, "MKA stopped before its first media packet");
+					else if (stream->terminal_ack && stream->temporal_frequency && !stream->terminal_media_ok)
+						dstr_copy(&stream->helper_error, "missing or invalid scoped media finalization receipt");
 					else
 						dstr_printf(&stream->helper_error, "mux helper did not finalize the file (exit code %d)",
 							    ret);
@@ -898,7 +1313,49 @@ static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, boo
 	obs_data_release(settings);
 }
 
-bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
+#ifdef _WIN32
+static size_t pack_pcm(uint8_t *pcm, const struct encoder_packet *packet, const struct vg_mux_proof *proof)
+{
+	const struct obs_pcm_provenance *source = packet->pcm_provenance;
+	const uint32_t samples = source ? source->samples : packet->pcm_provenance_samples;
+	const uint32_t rate = source ? source->rate : packet->pcm_provenance_rate;
+	const uint32_t storage_status = packet->pcm_provenance_status;
+	if (!source && storage_status != OBS_PCM_STORAGE_LIMIT)
+		return 0;
+	const uint32_t count = source ? source->count : 1;
+	if (!count || count > OBS_PCM_MAX_FRAGMENTS || (source && (!source->fragments || storage_status)))
+		return 0;
+
+	AV_WB64(pcm, (uint64_t)(source ? source->first : packet->audio_encoder_pts));
+	AV_WB32(pcm + 8, samples);
+	AV_WB32(pcm + 12, rate);
+	AV_WB32(pcm + 16, (uint32_t)(source ? source->timebase_num : packet->timebase_num));
+	AV_WB32(pcm + 20, (uint32_t)(source ? source->timebase_den : packet->timebase_den));
+	AV_WB32(pcm + 24, count);
+	AV_WB32(pcm + 28, storage_status);
+	const struct obs_pcm_fragment missing = {.count = samples, .status = storage_status};
+	for (uint32_t i = 0; i < count; ++i) {
+		const struct obs_pcm_fragment *f = source ? &source->fragments[i] : &missing;
+		uint8_t *out = pcm + VG_PCM_HEADER_SIZE + i * VG_PCM_FRAGMENT_SIZE;
+		AV_WB32(out, f->offset);
+		AV_WB32(out + 4, f->count);
+		AV_WB32(out + 8, f->raw_offset);
+		AV_WB32(out + 12, f->raw_frames);
+		AV_WB32(out + 16, f->retained_offset);
+		AV_WB32(out + 20, f->retained_frames);
+		AV_WB32(out + 24, f->status);
+		AV_WB64(out + 28, f->block);
+		AV_WB64(out + 36, f->raw_ns);
+		AV_WB64(out + 44, f->native_ns);
+		AV_WB64(out + 52, f->pause_ns);
+		AV_WB64(out + 60, f->resume_ns);
+	}
+	const size_t size = VG_PCM_HEADER_SIZE + count * VG_PCM_FRAGMENT_SIZE;
+	return vg_valid_pcm(pcm, size, proof, rate, samples) ? size : 0;
+}
+#endif
+
+static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_packet *packet, bool codec_header)
 {
 	bool is_video = packet->type == OBS_ENCODER_VIDEO;
 	size_t ret;
@@ -910,6 +1367,76 @@ bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 				       .type = is_video ? FFM_PACKET_VIDEO : FFM_PACKET_AUDIO,
 				       .keyframe = packet->keyframe};
 
+#ifdef _WIN32
+	struct vg_mux_proof proof;
+	uint8_t pcm[4 + VG_PCM_MAX_SIZE];
+	size_t pcm_size = 0;
+	const bool observed_media = stream->mux_identity_enabled && !codec_header;
+	bool tagged = observed_media && !stream->temporal_unbound;
+	if (tagged) {
+		const uint32_t track = is_video ? 1 : (uint32_t)packet->track_idx + (stream->audio_only ? 1 : 2);
+		uint8_t *p = proof.bytes;
+		memcpy(p, "VGQ1", 4);
+		memcpy(p + 4, packet->proof_session, 16);
+		AV_WB32(p + 20, stream->proof_output);
+		AV_WB32(p + 24, stream->proof_generation);
+		AV_WB32(p + 28, track);
+		AV_WB64(p + 32, packet->proof_ordinal);
+		AV_WB64(p + 40, packet->proof_native_ns);
+		p[48] = is_video ? 1 : 2;
+		p[49] = 1; /* OBS Windows QPC expressed in nanoseconds */
+		p[50] = packet->proof_status;
+		p[51] = 0;
+		memcpy(p + 52, packet->proof_clock_epoch, 16);
+		if (packet->size > INT_MAX) {
+			warn("media packet exceeds muxer size limit");
+			signal_failure(stream);
+			return false;
+		}
+		if (!vg_valid_proof(&proof, track, is_video) ||
+		    memcmp(packet->proof_session, stream->proof_session, 16) ||
+		    memcmp(packet->proof_clock_epoch, stream->proof_epoch, 16)) {
+			tagged = false;
+		}
+		info.type = is_video ? FFM_PACKET_VIDEO_PROOF : FFM_PACKET_AUDIO_PROOF;
+		if (tagged && stream->association_receipt && !is_video) {
+			if (track <= 1 + MAX_AUDIO_MIXES && stream->temporal_tracks[track - 1].pcm_pool_missing &&
+			    !packet->pcm_provenance) {
+				/* The native AAC encoder still owns the original PTS and
+				 * frame size. Preserve the association and unknown cells. */
+				struct encoder_packet missing = *packet;
+				missing.pcm_provenance_status = OBS_PCM_STORAGE_LIMIT;
+				missing.pcm_provenance_samples = (uint32_t)obs_encoder_get_frame_size(packet->encoder);
+				missing.pcm_provenance_rate = obs_encoder_get_sample_rate(packet->encoder);
+				pcm_size = pack_pcm(pcm + 4, &missing, &proof);
+			} else {
+				pcm_size = pack_pcm(pcm + 4, packet, &proof);
+			}
+			tagged = pcm_size != 0;
+			AV_WB32(pcm, (uint32_t)pcm_size);
+			info.type = FFM_PACKET_AUDIO_PCM_PROOF;
+		}
+		if (!tagged) {
+			warn("invalid native packet identity or PCM attachment");
+			if (!stream->temporal_only) {
+				signal_failure(stream);
+				return false;
+			}
+			/* The ordinary record is unambiguous in temporal-only mode.
+			 * The helper invalidates the index and still writes the bytes. */
+			stream->temporal_unbound = true;
+			info.type = is_video ? FFM_PACKET_VIDEO : FFM_PACKET_AUDIO;
+		} else if (stream->proof_diagnostics) {
+			char hex[VG_PROOF_SIZE * 2 + 1];
+			obs_mux_proof_hex(proof.bytes, sizeof(proof.bytes), hex);
+			blog(LOG_INFO, "[VGQ1.send] encoder=%p token=%s pts=%" PRId64 " dts=%" PRId64,
+			     (void *)packet->encoder, hex, info.pts, info.dts);
+		}
+	}
+#else
+	UNUSED_PARAMETER(codec_header);
+#endif
+
 	if (stream->split_file) {
 		if (is_video) {
 			info.dts -= stream->video_pts_offset;
@@ -920,12 +1447,30 @@ bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 		}
 	}
 
-	ret = os_process_pipe_write(stream->pipe, (const uint8_t *)&info, sizeof(info));
+#ifdef _WIN32
+	if (tagged && stream->temporal_frequency)
+		ret = send_temporal(stream, AV_RB32(proof.bytes + 28), &info) ? sizeof(info) : 0;
+	else
+#endif
+		ret = os_process_pipe_write(stream->pipe, (const uint8_t *)&info, sizeof(info));
 	if (ret != sizeof(info)) {
 		warn("os_process_pipe_write for info structure failed");
 		signal_failure(stream);
 		return false;
 	}
+
+#ifdef _WIN32
+	if (tagged && os_process_pipe_write(stream->pipe, proof.bytes, sizeof(proof.bytes)) != sizeof(proof.bytes)) {
+		warn("incomplete mux proof pipe write");
+		signal_failure(stream);
+		return false;
+	}
+	if (pcm_size && os_process_pipe_write(stream->pipe, pcm, pcm_size + 4) != pcm_size + 4) {
+		warn("incomplete PCM provenance pipe write");
+		signal_failure(stream);
+		return false;
+	}
+#endif
 
 	ret = os_process_pipe_write(stream->pipe, packet->data, packet->size);
 	if (ret != packet->size) {
@@ -935,11 +1480,20 @@ bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 	}
 
 	stream->total_bytes += packet->size;
+#ifdef _WIN32
+	if (observed_media && stream->association_receipt)
+		++stream->association_packets;
+#endif
 
 	if (stream->split_file)
 		stream->cur_size += packet->size;
 
 	return true;
+}
+
+bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
+{
+	return write_packet_internal(stream, packet, false);
 }
 
 static bool send_audio_headers(struct ffmpeg_muxer *stream, obs_encoder_t *aencoder, size_t idx)
@@ -948,7 +1502,7 @@ static bool send_audio_headers(struct ffmpeg_muxer *stream, obs_encoder_t *aenco
 
 	if (!obs_encoder_get_extra_data(aencoder, &packet.data, &packet.size))
 		return false;
-	return write_packet(stream, &packet);
+	return write_packet_internal(stream, &packet, true);
 }
 
 static bool send_video_headers(struct ffmpeg_muxer *stream)
@@ -959,7 +1513,7 @@ static bool send_video_headers(struct ffmpeg_muxer *stream)
 
 	if (!obs_encoder_get_extra_data(vencoder, &packet.data, &packet.size))
 		return false;
-	return write_packet(stream, &packet);
+	return write_packet_internal(stream, &packet, true);
 }
 
 bool send_headers(struct ffmpeg_muxer *stream)

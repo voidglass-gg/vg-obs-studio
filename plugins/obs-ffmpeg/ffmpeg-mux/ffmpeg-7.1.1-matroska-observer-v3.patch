@@ -1,0 +1,78 @@
+--- a/libavformat/matroskaenc.c
++++ b/libavformat/matroskaenc.c
+@@ -247,6 +247,7 @@
+     VGMatroskaBlockObserver vg_block_observer;
+     void                   *vg_observer_opaque;
+     uint64_t                vg_cluster;
++    int vg_report_relocations;
+     VGMatroskaMasterObserver vg_master_observer;
+     void                   *vg_master_opaque;
+ 
+@@ -3248,6 +3249,18 @@
+             size += 4 + length_size;
+             if (offset + mkv->reserve_cues_space < size) {
+                 if (mkv->move_cues_to_front) {
++                    /* For the guarded writer, keep the existing reserved Void
++                     * and append Cues when front insertion would require a
++                     * recording-sized copy at STOP. No original locator moves. */
++                    if (mkv->vg_report_relocations &&
++                        endpos - (mkv->cues_pos + mkv->reserve_cues_space) > 8 * 1024 * 1024) {
++                        mkv->move_cues_to_front = 0;
++                        mkv->reserve_cues_space = 0;
++                        offset = 0;
++                        length_size = 0;
++                        ffio_reset_dyn_buf(cues);
++                        goto redo_cues;
++                    }
+                     offset = size - mkv->reserve_cues_space;
+                     ffio_reset_dyn_buf(cues);
+                     goto redo_cues;
+@@ -3262,13 +3275,24 @@
+                 if (offset) {
+                     ret = ff_format_shift_data(s, mkv->cues_pos + mkv->reserve_cues_space,
+                                                offset);
++                    if (ret >= 0 && mkv->vg_report_relocations) {
++                        avio_flush(pb);
++                        if (pb->error < 0)
++                            ret = pb->error;
++                        else if (avio_tell(pb) != endpos + offset)
++                            ret = AVERROR(EIO);
++                    }
+                     if (ret < 0) {
+                         ffio_free_dyn_buf(&cues);
+                         return ret;
+                     }
+                     if (mkv->vg_master_observer)
+-                        mkv->vg_master_observer(mkv->vg_master_opaque, 0, 0,
+-                                                0, 0, NULL, 0);
++                        mkv->vg_master_observer(mkv->vg_master_opaque, 0,
++                                                mkv->vg_report_relocations ? offset : 0,
++                                                mkv->vg_report_relocations ?
++                                                    mkv->cues_pos + mkv->reserve_cues_space : 0,
++                                                mkv->vg_report_relocations ? endpos : 0,
++                                                NULL, 0);
+                     endpos += offset;
+                 }
+                 if ((ret64 = avio_seek(pb, mkv->cues_pos, SEEK_SET)) < 0) {
+@@ -3641,6 +3665,21 @@
+     mkv->vg_master_opaque = opaque;
+     return 0;
+ }
++/* id 0 reports a completed positive insertion as (delta, original start,
++ * original exclusive end). Older registrations retain the v2 sentinel. */
++int av_voidglass_set_matroska_master_observer_v3(AVFormatContext *s,
++                                                 VGMatroskaMasterObserver cb,
++                                                 void *opaque);
++int av_voidglass_set_matroska_master_observer_v3(AVFormatContext *s,
++                                                 VGMatroskaMasterObserver cb,
++                                                 void *opaque)
++{
++    int ret = av_voidglass_set_matroska_master_observer_v2(s, cb, opaque);
++    if (ret >= 0)
++        ((MatroskaMuxContext *)s->priv_data)->vg_report_relocations = 1;
++    return ret;
++}
++
+ #endif
+ 
+ #if CONFIG_MATROSKA_MUXER

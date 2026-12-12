@@ -30,6 +30,7 @@ target_sources(
     $<$<BOOL:${ENABLE_HEVC}>:obs-hevc.h>
     obs-audio-controls.c
     obs-audio-controls.h
+    obs-audio-sample-clock.h
     obs-audio.c
     obs-av1.c
     obs-av1.h
@@ -310,6 +311,7 @@ set(
   obs-data.h
   obs-defs.h
   obs-encoder.h
+  obs-temporal-control.h
   obs-hotkey.h
   obs-hotkeys.h
   obs-interaction.h

@@ -309,6 +309,8 @@ extern void obs_display_free(struct obs_display *display);
 /* ------------------------------------------------------------------------- */
 /* core */
 
+#include "obs-audio-sample-clock.h"
+
 struct obs_vframe_info {
 	uint64_t timestamp;
 	int count;
@@ -319,6 +321,7 @@ struct obs_tex_frame {
 	gs_texture_t *tex_uv;
 	uint32_t handle;
 	uint64_t timestamp;
+	uint64_t raster_timestamp;
 	uint64_t lock_key;
 	int count;
 	bool released;
@@ -344,6 +347,8 @@ struct obs_core_video_mix {
 	enum gs_color_space render_space;
 	bool texture_rendered;
 	bool textures_copied[NUM_TEXTURES];
+	uint64_t rendered_raster;
+	uint64_t staged_raster[NUM_TEXTURES];
 	bool texture_converted;
 	bool using_nv12_tex;
 	bool using_p010_tex;
@@ -1185,7 +1190,11 @@ struct caption_track_data {
 
 struct pause_data {
 	pthread_mutex_t mutex;
+	struct obs_temporal_history *temporal;
+	unsigned temporal_users;
+	volatile long temporal_published;
 	uint64_t last_video_ts;
+	uint64_t divided_raw_gate_period;
 	uint64_t ts_start;
 	uint64_t ts_end;
 	uint64_t ts_offset;
@@ -1417,6 +1426,14 @@ struct obs_encoder {
 	int64_t cur_pts;
 
 	struct deque audio_input_buffer[MAX_AV_PLANES];
+	struct obs_pcm_clock pcm_clock;
+	struct obs_pcm_provenance_pool *pcm_provenance;
+	bool pcm_provenance_enabled;
+	bool mux_proof_enabled;
+	bool mux_proof_diagnostics;
+	uint64_t mux_proof_ordinal;
+	uint8_t mux_proof_session[16];
+	uint8_t mux_proof_epoch[16];
 	uint8_t *audio_output_buffer[MAX_AV_PLANES];
 
 	/* if a video encoder is paired with an audio encoder, make it start
@@ -1469,7 +1486,6 @@ extern void obs_encoder_remove_output(struct obs_encoder *encoder, struct obs_ou
 extern bool start_gpu_encode(obs_encoder_t *encoder);
 extern void stop_gpu_encode(obs_encoder_t *encoder);
 
-extern bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const uint64_t *frame_cts);
 extern void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt);
 
 void obs_encoder_destroy(obs_encoder_t *encoder);

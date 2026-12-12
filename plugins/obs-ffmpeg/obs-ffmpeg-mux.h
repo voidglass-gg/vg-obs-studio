@@ -11,6 +11,15 @@
 
 typedef DARRAY(struct encoder_packet) mux_packets_t;
 
+#ifdef _WIN32
+#include "ffmpeg-mux/mux-terminal.h"
+struct temporal_cursor {
+	obs_encoder_t *encoder;
+	uint64_t cursor, emitted;
+	bool declared, begun, unavailable, pcm_pool_missing;
+};
+#endif
+
 struct ffmpeg_muxer {
 	obs_output_t *output;
 	os_process_pipe_t *pipe;
@@ -76,6 +85,25 @@ struct ffmpeg_muxer {
 	bool helper_closed_file;
 	pthread_mutex_t observer_mutex;
 	bool exclusive_started;
+	bool mux_identity_enabled;
+	bool association_receipt;
+	bool proof_diagnostics;
+	uint64_t association_packets;
+	uint64_t temporal_frequency;
+	bool temporal_only;
+	bool temporal_unbound;
+	bool measure_temporal;
+	void *terminal_ack, *terminal_commit;
+	bool terminal_seen, terminal_fault, terminal_fenced, terminal_media_ok, terminal_for_stop;
+	char terminal_text[VG_TERMINAL_TEXT + 1];
+	void (*terminal_observer)(void *, const char *);
+	uint64_t temporal_reads, temporal_busy, temporal_bytes, temporal_copy_ticks;
+	uint64_t temporal_pipe_calls, temporal_pipe_ticks, temporal_pipe_max;
+	struct temporal_cursor temporal_tracks[1 + MAX_AUDIO_MIXES];
+	uint8_t proof_session[16];
+	uint8_t proof_epoch[16];
+	uint32_t proof_output;
+	uint32_t proof_generation;
 	void (*packet_observer)(void *, const struct encoder_packet *);
 	void *packet_observer_data;
 #endif

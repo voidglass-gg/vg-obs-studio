@@ -31,6 +31,7 @@ extern "C" {
 
 struct obs_encoder;
 typedef struct obs_encoder obs_encoder_t;
+struct obs_pcm_provenance;
 
 #define OBS_ENCODER_CAP_DEPRECATED (1 << 0)
 #define OBS_ENCODER_CAP_PASS_TEXTURE (1 << 1)
@@ -94,6 +95,9 @@ struct encoder_packet_time {
 	 * and packet interleaving.
 	 */
 	uint64_t pir;
+	/* Composition of the raster actually encoded, zero when unavailable. */
+	uint64_t raster_timestamp;
+	bool proof_ambiguous;
 };
 
 /** Encoder output packet */
@@ -141,6 +145,23 @@ struct encoder_packet {
 
 	/** Encoder from which the track originated from */
 	obs_encoder_t *encoder;
+	/* Audio sample zero and encoder presentation ticks before output rebasing. */
+	uint64_t audio_input_origin_ns;
+	int64_t audio_encoder_pts;
+	/* Actual retained input block containing this packet's first sample. */
+	uint64_t audio_sample_timestamp;
+	/* Assigned before fan-out to any outputs. Zero ordinal means proof disabled. */
+	uint64_t proof_ordinal;
+	uint64_t proof_native_ns;
+	uint8_t proof_status;
+	uint8_t proof_session[16];
+	uint8_t proof_clock_epoch[16];
+	/* PCM input evidence follows this packet through the encoded output queues.
+	 * Audio encoder callbacks borrow it until return. Packet refs retain it. */
+	const struct obs_pcm_provenance *pcm_provenance;
+	uint32_t pcm_provenance_samples;
+	uint32_t pcm_provenance_rate;
+	uint8_t pcm_provenance_status;
 };
 
 /** Encoder input frame */
