@@ -1028,7 +1028,10 @@ enum obs_encoder_type obs_get_encoder_type(const char *id)
 
 uint32_t obs_encoder_get_encoded_frames(const obs_encoder_t *encoder)
 {
-	return obs_encoder_valid(encoder, "obs_output_get_encoded_frames") ? encoder->encoded_frames : 0;
+	if (!obs_encoder_valid(encoder, "obs_output_get_encoded_frames"))
+		return 0;
+
+	return (uint32_t)os_atomic_load_long(&encoder->encoded_frames);
 }
 
 void obs_encoder_set_scaled_size(obs_encoder_t *encoder, uint32_t width, uint32_t height)
@@ -1716,7 +1719,7 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 
 		// Count number of video frames successfully encoded
 		if (pkt->type == OBS_ENCODER_VIDEO)
-			encoder->encoded_frames++;
+			os_atomic_inc_long(&encoder->encoded_frames);
 	}
 }
 
