@@ -1407,7 +1407,7 @@ struct obs_encoder {
 	video_t *fps_override;
 
 	// Number of frames successfully encoded
-	uint32_t encoded_frames;
+	volatile long encoded_frames;
 
 	/* Regions of interest to prioritize during encoding */
 	pthread_mutex_t roi_mutex;
