@@ -433,6 +433,15 @@ void obs_source_audio_output_capture_device_changed(obs_source_t *src, const cha
 	}
 }
 
+static void process_audio_end(void *data, calldata_t *params)
+{
+	obs_source_t *source = data;
+	UNUSED_PARAMETER(params);
+	pthread_mutex_lock(&source->audio_buf_mutex);
+	vg_process_tail_seal(&source->process_tail, source->audio_ts, source->audio_input_buf[0].size);
+	pthread_mutex_unlock(&source->audio_buf_mutex);
+}
+
 static obs_source_t *obs_source_create_internal(const char *id, const char *name, const char *uuid,
 						obs_data_t *settings, obs_data_t *hotkey_data, bool private,
 						uint32_t last_obs_ver, obs_canvas_t *canvas)
@@ -479,6 +488,12 @@ static obs_source_t *obs_source_create_internal(const char *id, const char *name
 
 	if (!obs_source_init(source))
 		goto fail;
+
+	if (strcmp(id, "wasapi_process_output_capture") == 0 &&
+	    obs_data_get_bool(source->context.settings, "voidglass_process_identity")) {
+		source->process_tail.enabled = true;
+		proc_handler_add(source->context.procs, "void voidglass_process_audio_end()", process_audio_end, source);
+	}
 
 	/* Scenes need canvases, fall back to using default canvas if none provided here. */
 	if (requires_canvas(source) && !canvas) {
@@ -789,6 +804,14 @@ static void obs_source_destroy_defer(struct obs_source *source)
 			const struct vg_pcm_discard *v = &d->items[i];
 			blog(LOG_INFO,
 			     "[VGPCM.discard] source=\"%s\" index=%zu pendingNs=%" PRIu64 " clearedNs=%" PRIu64
+			     " frames=%zu nonzero=%zu lastNonzero=%zu valid=%d",
+			     source->context.name, i, v->pending_ns, v->cleared_ns, v->frames, v->nonzero,
+			     v->last_nonzero, (int)v->valid);
+		}
+		for (i = 0; i < d->tail_count && i < VG_PCM_MAX_DISCARDS; i++) {
+			const struct vg_pcm_discard *v = &d->tails[i];
+			blog(LOG_INFO,
+			     "[VGPCM.tail] source=\"%s\" index=%zu firstNs=%" PRIu64 " consumedNs=%" PRIu64
 			     " frames=%zu nonzero=%zu lastNonzero=%zu valid=%d",
 			     source->context.name, i, v->pending_ns, v->cleared_ns, v->frames, v->nonzero,
 			     v->last_nonzero, (int)v->valid);
@@ -1482,6 +1505,7 @@ static void reset_audio_data(obs_source_t *source, uint64_t os_time)
 	}
 
 	source->last_audio_input_buf_size = 0;
+	vg_process_tail_clear(&source->process_tail);
 	source->audio_ts = os_time;
 	source->next_audio_sys_ts_min = os_time;
 }
@@ -1631,6 +1655,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 
 	pthread_mutex_lock(&source->audio_buf_mutex);
 
+	vg_process_tail_input(&source->process_tail);
 	if (source->next_audio_sys_ts_min == in.timestamp) {
 		push_back = true;
 
@@ -5420,20 +5445,23 @@ static void audio_submix(obs_source_t *source, size_t channels, size_t sample_ra
 }
 
 static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixers, size_t channels, size_t sample_rate,
-					     size_t size)
+					     size_t size, uint64_t mix_start, uint64_t mix_end)
 {
 	bool audio_submix = !!(source->info.output_flags & OBS_SOURCE_SUBMIX);
 
 	pthread_mutex_lock(&source->audio_buf_mutex);
 
 	if (source->audio_input_buf[0].size < size) {
-		source->audio_pending = true;
-		pthread_mutex_unlock(&source->audio_buf_mutex);
-		return;
+		if (!vg_process_tail_peek(&source->process_tail, source->audio_input_buf, source->audio_output_buf[0],
+					  size, channels, sample_rate, source->audio_ts, mix_start, mix_end)) {
+			source->audio_pending = true;
+			pthread_mutex_unlock(&source->audio_buf_mutex);
+			return;
+		}
+	} else {
+		for (size_t ch = 0; ch < channels; ch++)
+			deque_peek_front(&source->audio_input_buf[ch], source->audio_output_buf[0][ch], size);
 	}
-
-	for (size_t ch = 0; ch < channels; ch++)
-		deque_peek_front(&source->audio_input_buf[ch], source->audio_output_buf[0][ch], size);
 
 	pthread_mutex_unlock(&source->audio_buf_mutex);
 
@@ -5469,8 +5497,10 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 	source->audio_pending = false;
 }
 
-void obs_source_audio_render(obs_source_t *source, uint32_t mixers, size_t channels, size_t sample_rate, size_t size)
+void obs_source_audio_render(obs_source_t *source, uint32_t mixers, size_t channels, size_t sample_rate, size_t size,
+			     uint64_t mix_start, uint64_t mix_end)
 {
+	source->process_tail.rendered = 0;
 	if (!source->audio_output_buf[0][0]) {
 		source->audio_pending = true;
 		return;
@@ -5494,7 +5524,7 @@ void obs_source_audio_render(obs_source_t *source, uint32_t mixers, size_t chann
 		return;
 	}
 
-	process_audio_source_tick(source, mixers, channels, sample_rate, size);
+	process_audio_source_tick(source, mixers, channels, sample_rate, size, mix_start, mix_end);
 }
 
 bool obs_source_audio_pending(const obs_source_t *source)

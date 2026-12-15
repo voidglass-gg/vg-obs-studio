@@ -24,6 +24,13 @@ public:
 	uint64_t Creation() const { return created; }
 	bool Alive() const { return owner.Valid() && WaitForSingleObject(owner, 0) == WAIT_TIMEOUT; }
 
+	bool Exited() const
+	{
+		FILETIME birth{}, exit{}, kernel{}, user{};
+		return owner.Valid() && WaitForSingleObject(owner, 0) == WAIT_OBJECT_0 && GetProcessId(owner) == pid &&
+		       GetProcessTimes(owner, &birth, &exit, &kernel, &user) && Ticks(birth) == created && Ticks(exit);
+	}
+
 	bool Acquire()
 	{
 		// A lost client can be reopened on the SAME live process even
