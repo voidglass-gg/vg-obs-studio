@@ -18,6 +18,7 @@
 #include "obs.h"
 #include "obs-internal.h"
 #include "obs-temporal-history.h"
+#include "obs-pcm-edge.h"
 #include "obs-video-resume.h"
 #include "util/util_uint64.h"
 #include <limits.h>
@@ -440,6 +441,7 @@ static void add_connection(struct obs_encoder *encoder)
 	if (encoder->info.type == OBS_ENCODER_AUDIO) {
 		struct audio_convert_info audio_info = {0};
 		get_audio_info(encoder, &audio_info);
+		vg_pcm_open(encoder, &audio_info);
 
 		audio_output_connect(encoder->media, encoder->mixer_idx, &audio_info, receive_audio, encoder);
 	} else {
@@ -475,6 +477,7 @@ static void remove_connection(struct obs_encoder *encoder, bool shutdown)
 {
 	if (encoder->info.type == OBS_ENCODER_AUDIO) {
 		audio_output_disconnect(encoder->media, encoder->mixer_idx, receive_audio, encoder);
+		vg_pcm_close(encoder);
 	} else {
 		if (gpu_encode_available(encoder)) {
 			stop_gpu_encode(encoder);
@@ -530,6 +533,7 @@ void obs_encoder_destroy(obs_encoder_t *encoder)
 
 		free_audio_buffers(encoder);
 		release_pcm_provenance_pool(encoder->pcm_provenance);
+		free(encoder->pcm_probe);
 		free(encoder->pause.temporal);
 
 		if (encoder->context.data)
@@ -1979,6 +1983,8 @@ static bool send_audio_data(struct obs_encoder *encoder)
 	enc_frame.frames = (uint32_t)encoder->framesize;
 	enc_frame.pts = encoder->cur_pts;
 
+	if (encoder->pcm_probe)
+		vg_pcm_block(encoder, &encoder->pcm_probe->aac, enc_frame.data, enc_frame.frames, 0, enc_frame.pts);
 	if (!do_encode(encoder, &enc_frame, NULL))
 		return false;
 
@@ -2077,6 +2083,8 @@ static void receive_audio(void *param, size_t mix_idx, struct audio_data *in)
 
 	struct obs_encoder *encoder = param;
 	struct audio_data audio = *in;
+	if (encoder->pcm_probe)
+		vg_pcm_block(encoder, &encoder->pcm_probe->mix, in->data, in->frames, in->timestamp, -1);
 	struct obs_pcm_provenance_pool *provenance =
 		os_atomic_load_bool(&encoder->pcm_provenance_enabled) ? encoder->pcm_provenance : NULL;
 	struct obs_pcm_pause_gate gate = {0};
