@@ -311,6 +311,7 @@ extern void obs_display_free(struct obs_display *display);
 
 #include "obs-audio-sample-clock.h"
 #include "obs-process-tail.h"
+#include "obs-pcm-race.h"
 
 struct obs_vframe_info {
 	uint64_t timestamp;
@@ -1028,6 +1029,8 @@ struct obs_source {
 
 	/* canvas this source belongs to (only used for scenes) */
 	obs_weak_canvas_t *canvas;
+
+	struct vg_pcm_races *pcm_races;
 };
 
 extern struct obs_source_info *get_source_info(const char *id);

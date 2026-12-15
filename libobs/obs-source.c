@@ -439,6 +439,8 @@ static void process_audio_end(void *data, calldata_t *params)
 	UNUSED_PARAMETER(params);
 	pthread_mutex_lock(&source->audio_buf_mutex);
 	vg_process_tail_seal(&source->process_tail, source->audio_ts, source->audio_input_buf[0].size);
+	if (source->pcm_races)
+		vg_pcm_race_exit(source->pcm_races);
 	pthread_mutex_unlock(&source->audio_buf_mutex);
 }
 
@@ -492,6 +494,8 @@ static obs_source_t *obs_source_create_internal(const char *id, const char *name
 	if (strcmp(id, "wasapi_process_output_capture") == 0 &&
 	    obs_data_get_bool(source->context.settings, "voidglass_process_identity")) {
 		source->process_tail.enabled = true;
+		if (source->pcm_discards)
+			source->pcm_races = calloc(1, sizeof(*source->pcm_races));
 		proc_handler_add(source->context.procs, "void voidglass_process_audio_end()", process_audio_end, source);
 	}
 
@@ -817,6 +821,29 @@ static void obs_source_destroy_defer(struct obs_source *source)
 			     v->last_nonzero, (int)v->valid);
 		}
 		free(source->pcm_discards);
+	}
+
+	if (source->pcm_races) {
+		const struct vg_pcm_races *p = source->pcm_races;
+		blog(LOG_INFO, "[VGPCM.races] source=\"%s\" count=%zu capacity=%u", source->context.name, p->count,
+		     (unsigned)VG_PCM_RACE_LIMIT);
+		for (i = 0; i < p->count && i < VG_PCM_RACE_LIMIT; i++) {
+			const struct vg_pcm_race *r = &p->items[i];
+			blog(LOG_INFO,
+			     "[VGPCM.race] source=\"%s\" index=%zu tickNs=%" PRIu64 " endNs=%" PRIu64
+			     " readNs=%" PRIu64 " sourceNs=%" PRIu64 " wanted=%zu available=%zu arrivals=%zu"
+			     " submitted=%zu arrivalNs=%" PRIu64 " suppliedNs=%" PRIu64 " placedNs=%" PRIu64
+			     " retireNs=%" PRIu64 " actualTickNs=%" PRIu64 " actualEndNs=%" PRIu64
+			     " atRetireNs=%" PRIu64 " queued=%zu nonzero=%zu remaining=%zu afterNs=%" PRIu64
+			     " pending=%d buffering=%d changed=%d exitSeen=%d nextArrivalNs=%" PRIu64
+			     " nextSuppliedNs=%" PRIu64 " nextPlacedNs=%" PRIu64,
+			     source->context.name, i, r->tick_ns, r->tick_end_ns, r->read_ns, r->source_ns, r->wanted,
+			     r->available, r->arrivals, r->submitted, r->first_arrival_ns, r->first_supplied_ns,
+			     r->first_placed_ns, r->retire_ns, r->actual_tick_ns, r->actual_end_ns, r->at_retire_ns,
+			     r->queued, r->nonzero, r->remaining, r->after_ns, (int)r->pending, (int)r->buffering,
+			     (int)r->changed, (int)r->exit_seen, r->next_arrival_ns, r->next_supplied_ns, r->next_placed_ns);
+		}
+		free(source->pcm_races);
 	}
 
 	audio_monitor_destroy(source->monitor);
@@ -1694,6 +1721,10 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 			source_output_audio_push_back(source, &in);
 		else
 			source_output_audio_place(source, &in);
+
+		if (source->pcm_races && (source->pcm_races->active || source->pcm_races->awaiting))
+			vg_pcm_race_arrival(source->pcm_races, source->audio_input_buf, source->audio_ts, data->timestamp,
+					    in.timestamp, in.frames, push_back);
 	}
 
 	pthread_mutex_unlock(&source->audio_buf_mutex);
@@ -5454,6 +5485,10 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 	if (source->audio_input_buf[0].size < size) {
 		if (!vg_process_tail_peek(&source->process_tail, source->audio_input_buf, source->audio_output_buf[0],
 					  size, channels, sample_rate, source->audio_ts, mix_start, mix_end)) {
+			if (source->pcm_races && (source->audio_mixers & mixers) && !source->process_tail.sealed &&
+			    !source->process_tail.advanced)
+				vg_pcm_race_arm(source->pcm_races, source->audio_input_buf, channels, sample_rate,
+						source->audio_ts, mix_start, mix_end, source->audio_pending);
 			source->audio_pending = true;
 			pthread_mutex_unlock(&source->audio_buf_mutex);
 			return;
