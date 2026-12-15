@@ -179,6 +179,33 @@ static bool ignore_audio(obs_source_t *source, size_t channels, size_t sample_ra
 	return false;
 }
 
+/* Called while the source and its input queues are locked. Never take
+ * another lock or perform I/O here. Inspect only the actual discarded tail. */
+static void observe_pcm_discard(obs_source_t *source, size_t channels, size_t size)
+{
+	struct vg_pcm_discards *d = source->pcm_discards;
+	size_t index = d->count++;
+	if (index >= VG_PCM_MAX_DISCARDS)
+		return;
+	struct vg_pcm_discard *v = &d->items[index];
+	v->pending_ns = d->pending_ns;
+	v->cleared_ns = os_gettime_ns();
+	v->frames = size / sizeof(float);
+	if (channels != 2 || size % sizeof(float) || v->frames >= AUDIO_OUTPUT_FRAMES ||
+	    source->audio_input_buf[1].size != size)
+		return;
+	float left[AUDIO_OUTPUT_FRAMES], right[AUDIO_OUTPUT_FRAMES];
+	deque_peek_front(&source->audio_input_buf[0], left, size);
+	deque_peek_front(&source->audio_input_buf[1], right, size);
+	for (size_t i = 0; i < v->frames; i++) {
+		if (left[i] != 0.0f || right[i] != 0.0f) {
+			v->nonzero++;
+			v->last_nonzero = i + 1;
+		}
+	}
+	v->valid = true;
+}
+
 static bool discard_if_stopped(obs_source_t *source, size_t channels)
 {
 	size_t last_size;
@@ -201,6 +228,8 @@ static bool discard_if_stopped(obs_source_t *source, size_t channels)
 			return false;
 		}
 
+		if (source->pcm_discards)
+			observe_pcm_discard(source, channels, size);
 		for (size_t ch = 0; ch < channels; ch++)
 			deque_pop_front(&source->audio_input_buf[ch], NULL, source->audio_input_buf[ch].size);
 
@@ -213,6 +242,8 @@ static bool discard_if_stopped(obs_source_t *source, size_t channels)
 #endif
 		return true;
 	} else {
+		if (source->pcm_discards)
+			source->pcm_discards->pending_ns = source->audio_ts;
 		source->last_audio_input_buf_size = size;
 		return false;
 	}

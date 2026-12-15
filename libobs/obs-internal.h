@@ -808,6 +808,24 @@ struct media_action {
 	};
 };
 
+/* Passive qualification counters for short buffers retired by the A/V mixer.
+ * Set before publication, written with audio_buf_mutex, read after unlink. */
+#define VG_PCM_MAX_DISCARDS 32
+struct vg_pcm_discard {
+	uint64_t pending_ns;
+	uint64_t cleared_ns;
+	size_t frames;
+	size_t nonzero;
+	size_t last_nonzero;
+	bool valid;
+};
+
+struct vg_pcm_discards {
+	uint64_t pending_ns;
+	size_t count;
+	struct vg_pcm_discard items[VG_PCM_MAX_DISCARDS];
+};
+
 struct obs_source {
 	struct obs_context_data context;
 	struct obs_source_info info;
@@ -871,6 +889,7 @@ struct obs_source {
 	uint64_t audio_ts;
 	struct deque audio_input_buf[MAX_AUDIO_CHANNELS];
 	size_t last_audio_input_buf_size;
+	struct vg_pcm_discards *pcm_discards;
 	DARRAY(struct audio_action) audio_actions;
 	float *audio_output_buf[MAX_AUDIO_MIXES][MAX_AUDIO_CHANNELS];
 	float *audio_mix_buf[MAX_AUDIO_CHANNELS];

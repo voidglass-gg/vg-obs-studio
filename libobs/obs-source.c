@@ -474,6 +474,9 @@ static obs_source_t *obs_source_create_internal(const char *id, const char *name
 		}
 	}
 
+	if (obs_data_get_bool(source->context.settings, "voidglass_observe_pcm"))
+		source->pcm_discards = calloc(1, sizeof(*source->pcm_discards));
+
 	if (!obs_source_init(source))
 		goto fail;
 
@@ -778,6 +781,20 @@ static void obs_source_destroy_defer(struct obs_source *source)
 	}
 
 	blog(LOG_DEBUG, "%ssource '%s' destroyed", source->context.private ? "private " : "", source->context.name);
+
+	if (source->pcm_discards) {
+		const struct vg_pcm_discards *d = source->pcm_discards;
+		blog(LOG_INFO, "[VGPCM.source] source=\"%s\" discards=%zu", source->context.name, d->count);
+		for (i = 0; i < d->count && i < VG_PCM_MAX_DISCARDS; i++) {
+			const struct vg_pcm_discard *v = &d->items[i];
+			blog(LOG_INFO,
+			     "[VGPCM.discard] source=\"%s\" index=%zu pendingNs=%" PRIu64 " clearedNs=%" PRIu64
+			     " frames=%zu nonzero=%zu lastNonzero=%zu valid=%d",
+			     source->context.name, i, v->pending_ns, v->cleared_ns, v->frames, v->nonzero,
+			     v->last_nonzero, (int)v->valid);
+		}
+		free(source->pcm_discards);
+	}
 
 	audio_monitor_destroy(source->monitor);
 
