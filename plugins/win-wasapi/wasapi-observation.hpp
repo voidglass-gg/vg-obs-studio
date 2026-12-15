@@ -1,16 +1,21 @@
 #pragma once
 
 #include <cinttypes>
+#include "wasapi-clock-observation.hpp"
 
 // Qualification-only counters. Timestamps refer to the submitted stream,
 // position and qpc100ns to the first sample in the last WASAPI packet.
 struct WasapiObservation {
+	WasapiClockObservation clock;
 	uint64_t packets = 0, frames = 0, silent = 0, discontinuities = 0, errors = 0;
 	uint64_t position = 0, qpc = 0, timestamp = 0, last = 0, nonzero = 0, nonzero_ns = 0;
 	uint32_t flags = 0, count = 0;
 
 	void Observe(const obs_source_audio &data, uint64_t pos, uint64_t ts, uint32_t f)
 	{
+		clock.Observe(pos, ts, data.timestamp, data.frames, data.samples_per_sec, f,
+			      (f & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0,
+			      (f & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0);
 		++packets;
 		position = pos;
 		qpc = ts;
@@ -51,5 +56,17 @@ struct WasapiObservation {
 		     " silentPackets=%" PRIu64 " timestampErrors=%" PRIu64,
 		     source, generation, pid, creation, packets, frames, rate, position, qpc, flags, count, timestamp,
 		     last, nonzero, nonzero_ns, discontinuities, silent, errors);
+		if (!pid && !creation && clock.packets) {
+			blog(LOG_INFO,
+			     "[VGWASAPI.clock] source=\"%s\" generation=%" PRIu64 " packets=%" PRIu64
+			     " rate=%u firstFlags=%u lateDiscontinuities=%" PRIu64 " pairs=%" PRIu64
+			     " changedFormat=%d positionGaps=%" PRIu64 " positionOverlaps=%" PRIu64
+			     " deviceGaps=%" PRIu64 " deviceOverlaps=%" PRIu64 " suppliedGaps=%" PRIu64
+			     " suppliedOverlaps=%" PRIu64 " maxDeviceGap=%" PRIu64 " maxDeviceOverlap=%" PRIu64,
+			     source, generation, clock.packets, clock.rate, clock.first_flags, clock.late_breaks,
+			     clock.usable_pairs, (int)clock.changed_format, clock.position.gaps, clock.position.overlaps,
+			     clock.device.gaps, clock.device.overlaps, clock.supplied.gaps, clock.supplied.overlaps,
+			     clock.device.max_gap, clock.device.max_overlap);
+		}
 	}
 };
