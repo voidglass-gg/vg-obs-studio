@@ -1,4 +1,5 @@
 #include "../owned-close-queue.hpp"
+#include "../close-witness.hpp"
 #include "../border-access.hpp"
 #include <atomic>
 #include <future>
@@ -338,9 +339,154 @@ static void OptionalBorderConsent()
 	Check(replacement.hides == 1 && !first.hides, "allowed live session hides border once");
 }
 
+namespace close_test {
+using Step = wgc::CloseStep;
+using Witness = wgc::CloseWitness;
+static std::atomic<uint64_t> clock_ticks{0};
+static uint64_t Tick() noexcept { return ++clock_ticks; }
+
+struct State {
+	Witness witness;
+	Step blocked = Step::Retire;
+	std::promise<void> reached, resume;
+	bool matched = true;
+	unsigned calls = 0, failures = 0;
+
+	void Visit(Step step) noexcept
+	{
+		++calls;
+		Witness::Snapshot s;
+		if (blocked != Step::Retire && (!witness.TryRead(s) || s.step != step))
+			matched = false;
+		if (blocked == step) {
+			reached.set_value();
+			if (resume.get_future().wait_for(2s) != std::future_status::ready)
+				matched = false;
+		}
+	}
+};
+
+struct Resource {
+	State &state;
+	Step release;
+	Resource(State &s, Step step) : state(s), release(step) {}
+	~Resource() { state.Visit(release); }
+};
+struct Ref {
+	std::unique_ptr<Resource> value;
+	Ref(std::nullptr_t = nullptr) noexcept {}
+	explicit operator bool() const { return bool(value); }
+	void Close()
+	{
+		if (value->release == Step::PoolRelease) {
+			value->state.Visit(Step::PoolClose);
+		} else {
+			value->state.Visit(Step::SessionClose);
+			throw std::runtime_error("controlled session exception");
+		}
+	}
+};
+struct Bundle {
+	Witness *probe = nullptr;
+	Ref pool, session;
+	wgc::ObservedRelease<std::unique_ptr<Resource>, Step::Device> device;
+	wgc::ObservedRelease<std::unique_ptr<Resource>, Step::Access> access;
+};
+struct Policy {
+	State &state;
+	bool Initialize() noexcept { return true; }
+	void Uninitialize() noexcept {}
+	void Close(Bundle &b) noexcept
+	{
+		if (b.probe) b.probe->Enter(Step::Worker);
+		auto error = [&]() noexcept { ++state.failures; };
+		wgc::CloseResource(b.pool, b.probe, Step::PoolClose, Step::PoolRelease, error);
+		wgc::CloseResource(b.session, b.probe, Step::SessionClose, Step::SessionRelease, error);
+	}
+};
+
+static void BlockedAt(Step target)
+{
+	State state;
+	state.blocked = target;
+	const bool enabled = target != Step::Retire;
+	wgc::OwnedCloseQueue<Bundle, Policy, 1> queue{Policy{state}};
+	auto pool = std::make_unique<Resource>(state, Step::PoolRelease);
+	auto session = std::make_unique<Resource>(state, Step::SessionRelease);
+	auto device = std::make_unique<Resource>(state, Step::Device);
+	auto access = std::make_unique<Resource>(state, Step::Access);
+	Check(queue.Start(), "Witness worker initialized");
+	auto lease = queue.Reserve();
+	const auto ticket = lease.ticket;
+	auto *probe = enabled ? &state.witness : nullptr;
+	const auto before = clock_ticks.load();
+	if (probe) probe->Begin(ticket, 91, Tick);
+	queue.Retire(lease, [&](Bundle &b) noexcept {
+		b.probe = probe;
+		b.pool.value = std::move(pool);
+		b.session.value = std::move(session);
+		b.device.Take(std::move(device), probe);
+		b.access.Take(std::move(access), probe);
+	});
+	const bool entered = !enabled || state.reached.get_future().wait_for(2s) == std::future_status::ready;
+	Witness::Snapshot waiting, done;
+	bool observed = false;
+	const bool timely = queue.StopAndJoin(enabled ? 10ms : 2s, [&] {
+		observed = state.witness.TryRead(waiting);
+		state.resume.set_value();
+	});
+	Check(entered && state.matched && state.calls == 6 && state.failures == 1,
+	      "One close and release per resource, including a failed session Close");
+	if (!enabled) {
+		Check(timely && !observed && clock_ticks == before, "Disabled witness makes no clock reads");
+		return;
+	}
+	Check(!timely && observed && waiting.ticket == ticket && waiting.generation == 91 && waiting.step == target &&
+	      waiting.ticks[static_cast<size_t>(target)] > before && waiting.ticks.back() == 0,
+	      "Warning snapshot identifies the currently blocked operation");
+	Check(state.witness.TryRead(done) && done.step == Step::Released && done.ticks.back() > before,
+	      "Only completed releases mark the bundle released");
+}
+
+static void SnapshotReuse()
+{
+	Witness witness;
+	Witness::Snapshot row;
+	witness.Begin(1, 21, Tick);
+	witness.Enter(Step::Released);
+	witness.Begin(2, 22, Tick);
+	Check(witness.TryRead(row) && row.ticket == 2 && row.generation == 22 && row.ticks.back() == 0,
+	      "Reusing a slot clears the previous ticket and steps");
+	std::atomic<bool> done{false};
+	auto producer = std::async(std::launch::async, [&] {
+		for (uint64_t id = 3; id <= 4096; ++id) {
+			witness.Begin(id, id + 20, Tick);
+			witness.Enter(Step::Worker);
+			witness.Enter(Step::Released);
+		}
+		done = true;
+	});
+	bool coherent = true;
+	do {
+		if (witness.TryRead(row))
+			coherent &= row.ticket + 20 == row.generation && row.ticks[0] > 0 &&
+				    ((row.step == Step::Released) == bool(row.ticks.back()));
+	} while (!done);
+	producer.get();
+	Check(coherent && witness.TryRead(row) && row.ticket == 4096, "Concurrent snapshots never mix tickets");
+	witness.Reset();
+	Check(witness.TryRead(row) && row.ticket == 0, "Restart ignores earlier generations");
+}
+} // namespace close_test
+
 int main()
 {
 	try {
+		using Step = wgc::CloseStep;
+		for (auto step : {Step::Retire, Step::PoolClose, Step::PoolRelease, Step::SessionClose,
+				  Step::SessionRelease, Step::Device, Step::Access})
+			close_test::BlockedAt(step);
+		close_test::SnapshotReuse();
 		OptionalBorderConsent();
 		BlockedCloseKeepsProducerAndControlResponsive();
 		WarningThresholdCannotAuthorizeUnload();
