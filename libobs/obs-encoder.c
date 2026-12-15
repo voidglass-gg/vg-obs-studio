@@ -18,6 +18,7 @@
 #include "obs.h"
 #include "obs-internal.h"
 #include "obs-temporal-history.h"
+#include "obs-audio-cut.h"
 #include "obs-pcm-edge.h"
 #include "obs-video-resume.h"
 #include "util/util_uint64.h"
@@ -2087,27 +2088,41 @@ static void receive_audio(void *param, size_t mix_idx, struct audio_data *in)
 		vg_pcm_block(encoder, &encoder->pcm_probe->mix, in->data, in->frames, in->timestamp, -1);
 	struct obs_pcm_provenance_pool *provenance =
 		os_atomic_load_bool(&encoder->pcm_provenance_enabled) ? encoder->pcm_provenance : NULL;
-	struct obs_pcm_pause_gate gate = {0};
-
 	if (!encoder->first_received) {
 		encoder->first_raw_ts = audio.timestamp;
 		encoder->first_received = true;
 		clear_audio(encoder);
 	}
 
-	const bool ignore = audio_pause_check_observed(&encoder->pause, &audio, encoder->samplerate,
-						      provenance ? &gate : NULL);
-	if (provenance) {
-		provenance->raw_block++;
-		/* A cut at the end of a block can retain zero samples. Keep
-		 * the actual gate until the next observation is retained. */
-		if (gate.resume_ns)
-			provenance->pending_resume = gate;
+	struct pause_data *p = &encoder->pause;
+	pthread_mutex_lock(&p->mutex);
+	const uint64_t sequence = p->temporal ? p->temporal->sequence : 0;
+	struct obs_audio_cut cut = obs_cut_encoder_audio(&audio, encoder->samplerate, encoder->blocksize,
+							&p->ts_start, &p->ts_end, p->ts_offset, p->temporal);
+	if (p->temporal && p->temporal->sequence != sequence) {
+		const uint64_t next = p->temporal->sequence;
+		os_atomic_set_long(&p->temporal_published, next <= LONG_MAX ? (long)next : -1);
 	}
-	if (ignore)
-		goto end;
+	pthread_mutex_unlock(&p->mutex);
+	if (cut.missed_resume)
+		blog(LOG_WARNING, "Encoder PCM input skipped a resume gate; discontinuity observed");
 
-	if (!buffer_audio(encoder, &audio, in, provenance, gate))
+	if (provenance)
+		provenance->raw_block++;
+	bool ready = false;
+	struct obs_pcm_pause_gate gate = {.pause_ns = cut.pause_ns};
+	if (audio.frames)
+		ready = buffer_audio(encoder, &audio, in, provenance, gate);
+	if (cut.resume_ns) {
+		gate.resume_ns = cut.resume_ns;
+		/* Keep the gate until the next retained observation if the
+		 * resume consumed the very last sample of this block. */
+		if (provenance)
+			provenance->pending_resume = gate;
+		if (cut.tail.frames)
+			ready = buffer_audio(encoder, &cut.tail, in, provenance, gate);
+	}
+	if (!ready)
 		goto end;
 
 	while (encoder->audio_input_buffer[0].size >= encoder->framesize_bytes) {
