@@ -172,6 +172,7 @@ class WASAPISource {
 	bool hooked = false;
 	DWORD process_id = 0;
 	std::unique_ptr<ProcessLoopback> processTarget;
+	bool submitted_process_pcm = false;
 	bool observe_pcm = false;
 	uint64_t capture_generation = 0;
 	WasapiObservation observation;
@@ -879,6 +880,7 @@ void WASAPISource::Initialize()
 	}
 
 	++capture_generation;
+	submitted_process_pcm = false;
 	observation = {};
 	observedFrames.store(0);
 
@@ -1092,6 +1094,8 @@ bool WASAPISource::ProcessCaptureData()
 			}
 		} else {
 			obs_source_output_audio(source, &data);
+			if (processTarget && frames)
+				submitted_process_pcm = true;
 		}
 
 		if (observe_pcm) {
@@ -1355,6 +1359,14 @@ bool WASAPISource::ConfirmHook(HWND window)
 
 void WASAPISource::ClearHook(bool notify)
 {
+	/* Only a proven exit of the pinned owner can seal its submitted PCM.
+	 * A normal stop, a lost window or an unverifiable handle cannot. */
+	if (notify && client && submitted_process_pcm && processTarget && processTarget->Exited()) {
+		calldata_t cd = {};
+		proc_handler_call(obs_source_get_proc_handler(source), "voidglass_process_audio_end", &cd);
+		calldata_free(&cd);
+		submitted_process_pcm = false;
+	}
 	if (observe_pcm && client)
 		observation.Report(obs_source_get_name(source), capture_generation, process_id,
 				   processTarget ? processTarget->Creation() : 0, sampleRate);

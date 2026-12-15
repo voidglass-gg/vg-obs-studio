@@ -180,19 +180,19 @@ static bool ignore_audio(obs_source_t *source, size_t channels, size_t sample_ra
 }
 
 /* Called while the source and its input queues are locked. Never take
- * another lock or perform I/O here. Inspect only the actual discarded tail. */
-static void observe_pcm_discard(obs_source_t *source, size_t channels, size_t size)
+ * another lock or perform I/O here. Inspect only the real deque prefix. */
+static void observe_pcm_span(obs_source_t *source, size_t channels, size_t size, bool rendered)
 {
 	struct vg_pcm_discards *d = source->pcm_discards;
-	size_t index = d->count++;
+	size_t index = rendered ? d->tail_count++ : d->count++;
 	if (index >= VG_PCM_MAX_DISCARDS)
 		return;
-	struct vg_pcm_discard *v = &d->items[index];
-	v->pending_ns = d->pending_ns;
+	struct vg_pcm_discard *v = rendered ? &d->tails[index] : &d->items[index];
+	v->pending_ns = rendered ? source->audio_ts : d->pending_ns;
 	v->cleared_ns = os_gettime_ns();
 	v->frames = size / sizeof(float);
 	if (channels != 2 || size % sizeof(float) || v->frames >= AUDIO_OUTPUT_FRAMES ||
-	    source->audio_input_buf[1].size != size)
+	    source->audio_input_buf[1].size != source->audio_input_buf[0].size || source->audio_input_buf[0].size < size)
 		return;
 	float left[AUDIO_OUTPUT_FRAMES], right[AUDIO_OUTPUT_FRAMES];
 	deque_peek_front(&source->audio_input_buf[0], left, size);
@@ -229,7 +229,8 @@ static bool discard_if_stopped(obs_source_t *source, size_t channels)
 		}
 
 		if (source->pcm_discards)
-			observe_pcm_discard(source, channels, size);
+			observe_pcm_span(source, channels, size, false);
+		vg_process_tail_clear(&source->process_tail);
 		for (size_t ch = 0; ch < channels; ch++)
 			deque_pop_front(&source->audio_input_buf[ch], NULL, source->audio_input_buf[ch].size);
 
@@ -317,6 +318,18 @@ static inline void discard_audio(struct obs_core_audio *audio, obs_source_t *sou
 
 	size = total_floats * sizeof(float);
 
+	const size_t rendered = vg_process_tail_read(&source->process_tail, source->audio_ts);
+	if (rendered && !source->audio_pending) {
+		/* The buffered window can change after rendering. Only retire
+		 * the real prefix consumed by this tick, never scratch zeros. */
+		if (audio->buffering_wait_ticks)
+			return;
+		if (size > rendered)
+			size = rendered;
+		if (source->pcm_discards)
+			observe_pcm_span(source, channels, size, true);
+	}
+
 	if (source->audio_input_buf[0].size < size) {
 		if (discard_if_stopped(source, channels))
 			return;
@@ -325,6 +338,10 @@ static inline void discard_audio(struct obs_core_audio *audio, obs_source_t *sou
 		if (is_audio_source)
 			blog(LOG_DEBUG, "can't discard, data still pending");
 #endif
+		/* The existing pending path advances audio_ts without consuming
+		 * PCM. A later exit must not replay it at this newer timestamp. */
+		if (source->process_tail.enabled && source->audio_input_buf[0].size)
+			source->process_tail.advanced = true;
 		source->audio_ts = ts->end;
 		return;
 	}
@@ -332,6 +349,10 @@ static inline void discard_audio(struct obs_core_audio *audio, obs_source_t *sou
 	for (size_t ch = 0; ch < channels; ch++)
 		deque_pop_front(&source->audio_input_buf[ch], NULL, size);
 
+	if (!source->audio_input_buf[0].size)
+		vg_process_tail_clear(&source->process_tail);
+	else
+		source->process_tail.advanced = false;
 	source->last_audio_input_buf_size = 0;
 
 #if DEBUG_AUDIO == 1
@@ -471,7 +492,7 @@ static bool audio_buffer_insufficient(struct obs_source *source, size_t sample_r
 
 	size = total_floats * sizeof(float);
 
-	if (source->audio_input_buf[0].size < size) {
+	if (source->audio_input_buf[0].size < size && !vg_process_tail_read(&source->process_tail, source->audio_ts)) {
 		source->audio_pending = true;
 		return true;
 	}
@@ -659,7 +680,7 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 	/* render audio data */
 	for (size_t i = 0; i < audio->render_order.num; i++) {
 		obs_source_t *source = audio->render_order.array[i];
-		obs_source_audio_render(source, mixers, channels, sample_rate, audio_size);
+		obs_source_audio_render(source, mixers, channels, sample_rate, audio_size, ts.start, ts.end);
 		if (should_silence_monitored_source(source, audio))
 			clear_audio_output_buf(source, audio);
 
@@ -685,7 +706,8 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 
 				/* if we (potentially) recovered, re-render */
 				if (rerender)
-					obs_source_audio_render(source, mixers, channels, sample_rate, audio_size);
+					obs_source_audio_render(source, mixers, channels, sample_rate, audio_size, ts.start,
+								ts.end);
 			}
 		}
 	}

@@ -310,6 +310,7 @@ extern void obs_display_free(struct obs_display *display);
 /* core */
 
 #include "obs-audio-sample-clock.h"
+#include "obs-process-tail.h"
 
 struct obs_vframe_info {
 	uint64_t timestamp;
@@ -824,6 +825,8 @@ struct vg_pcm_discards {
 	uint64_t pending_ns;
 	size_t count;
 	struct vg_pcm_discard items[VG_PCM_MAX_DISCARDS];
+	size_t tail_count;
+	struct vg_pcm_discard tails[VG_PCM_MAX_DISCARDS];
 };
 
 struct obs_source {
@@ -890,6 +893,7 @@ struct obs_source {
 	struct deque audio_input_buf[MAX_AUDIO_CHANNELS];
 	size_t last_audio_input_buf_size;
 	struct vg_pcm_discards *pcm_discards;
+	struct vg_process_tail process_tail;
 	DARRAY(struct audio_action) audio_actions;
 	float *audio_output_buf[MAX_AUDIO_MIXES][MAX_AUDIO_CHANNELS];
 	float *audio_mix_buf[MAX_AUDIO_CHANNELS];
@@ -1148,7 +1152,7 @@ extern float obs_source_get_target_volume(obs_source_t *source, obs_source_t *ta
 extern uint64_t obs_source_get_last_async_ts(const obs_source_t *source);
 
 extern void obs_source_audio_render(obs_source_t *source, uint32_t mixers, size_t channels, size_t sample_rate,
-				    size_t size);
+				    size_t size, uint64_t mix_start, uint64_t mix_end);
 
 extern void add_alignment(struct vec2 *v, uint32_t align, int cx, int cy);
 
