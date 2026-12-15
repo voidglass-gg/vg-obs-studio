@@ -753,7 +753,13 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 	source = data->first_audio_source;
 	while (source) {
 		pthread_mutex_lock(&source->audio_buf_mutex);
+		struct vg_pcm_races *races = source->pcm_races;
+		if (races && races->active)
+			vg_pcm_race_retire(races->active, source->audio_input_buf, source->audio_ts, ts.start, ts.end,
+					   source->audio_pending, audio->buffering_wait_ticks != 0);
 		discard_audio(audio, source, channels, sample_rate, &ts);
+		if (races && races->active)
+			vg_pcm_race_finish(races, source->audio_input_buf, source->audio_ts);
 		pthread_mutex_unlock(&source->audio_buf_mutex);
 
 		source = (struct obs_source *)source->next_audio_source;

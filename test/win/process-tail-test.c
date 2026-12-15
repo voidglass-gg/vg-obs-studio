@@ -3,6 +3,8 @@
  * simulated. Use real wrapped deques and inspect both output channels. */
 #include "obs-process-tail.h"
 #include "observations.h"
+#include "util/platform.h"
+#define os_gettime_ns simulated_now
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -12,6 +14,7 @@ enum { frames = AUDIO_OUTPUT_FRAMES, rate = 48000, capacity = 5 * frames };
 static const uint64_t base = 10000000000ULL;
 static uint64_t now;
 static uint64_t os_gettime_ns(void) { return now; }
+#include "obs-pcm-race.h"
 static void pthread_mutex_lock(int *lock) { CHECK(!*lock); *lock = 1; }
 static void pthread_mutex_unlock(int *lock) { CHECK(*lock); *lock = 0; }
 #define apply_audio_volume(source, mixers, channels, rate) ((void)0)
@@ -28,6 +31,7 @@ typedef struct obs_source {
 	size_t last_audio_input_buf_size;
 	uint32_t audio_mixers;
 	struct vg_pcm_discards *pcm_discards;
+	struct vg_pcm_races *pcm_races;
 	struct vg_process_tail process_tail;
 } obs_source_t;
 #include "mixer.h"
