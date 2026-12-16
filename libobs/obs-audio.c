@@ -881,8 +881,13 @@ bool vg_audio_tick(audio_t *clock, uint64_t origin, uint64_t start, uint64_t end
 	struct obs_core_audio *a = &obs->audio;
 	struct vg_drain *d = &a->drain;
 	const long phase = os_atomic_load_long(&d->phase);
-	if (phase == VG_IDLE)
-		return false;
+	if (phase == VG_IDLE) {
+		if (!d->observed)
+			return false;
+		/* Preserve the final ledger until a new graph takes ownership. */
+		execute_audio_tasks();
+		return true;
+	}
 	const long epoch = os_atomic_load_long(&d->epoch);
 	if (d->observed != epoch) {
 		d->observed = epoch;
@@ -935,6 +940,10 @@ bool vg_audio_tick(audio_t *clock, uint64_t origin, uint64_t start, uint64_t end
 			deque_pop_front(&a->buffered_timestamps, NULL, sizeof(ts));
 			continue;
 		}
+		if (a->vg_reserve.held_ns == ts.start && !a->vg_reserve.next_at_ns) {
+			a->vg_reserve.next_start_ns = ts.start;
+			a->vg_reserve.next_at_ns = os_gettime_ns();
+		}
 		if ((last_end && last_end != ts.start) || !vg_audio_emit(clock, ts.end, ts.start, d->frames)) {
 			d->failed = true;
 			break;
@@ -952,6 +961,7 @@ bool vg_audio_tick(audio_t *clock, uint64_t origin, uint64_t start, uint64_t end
 	     r->discontinuities, (int)d->failed);
 	if (!vg_audio_eof(clock))
 		d->failed = true;
+	vg_audio_only_eof(epoch, d->cut, d->failed);
 	os_atomic_set_long(&d->phase, VG_DONE);
 	return true;
 }

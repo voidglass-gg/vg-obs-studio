@@ -325,6 +325,14 @@ static bool proof_uuid(const char *text, uint8_t bytes[16])
 }
 #endif
 
+static void vg_mka_eof(void *data, calldata_t *cd)
+{
+	struct ffmpeg_muxer *stream = data;
+	if (stream->audio_only && active(stream) && stopping(stream) &&
+	    stream->stop_ts == calldata_int(cd, "cut") / 1000)
+		deactivate(stream, calldata_bool(cd, "failed") ? OBS_OUTPUT_ENCODE_ERROR : 0);
+}
+
 static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 {
 	struct ffmpeg_muxer *stream = bzalloc(sizeof(*stream));
@@ -382,6 +390,9 @@ observation_configured:;
 	proc_handler_add(ph, "void split_file(out bool split_file_enabled)", split_file_proc, stream);
 
 #ifdef _WIN32
+	char lab[2];
+	if (stream->audio_only && GetEnvironmentVariableA("VOIDGLASS_LAB_RESERVE", lab, sizeof lab) == 1 && lab[0] == '1')
+		proc_handler_add(ph, "void vg_lab_mka_eof(int cut, bool failed)", vg_mka_eof, stream);
 	if (!stream->is_network && (stream->audio_only || obs_data_get_bool(settings, "voidglass_exclusive"))) {
 		char *name = os_generate_uuid();
 		HANDLE event = CreateEventA(NULL, TRUE, FALSE, name);

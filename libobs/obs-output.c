@@ -205,7 +205,7 @@ obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *se
 	int ret;
 
 	output = bzalloc(sizeof(struct obs_output));
-	if (strcmp(id, "ffmpeg_muxer") == 0)
+	if (strcmp(id, "ffmpeg_muxer") == 0 || strcmp(id, "voidglass_mka_muxer") == 0)
 		output->vg_epoch = os_atomic_load_long(&obs->audio.drain.epoch);
 	pthread_mutex_init_value(&output->interleaved_mutex);
 	pthread_mutex_init_value(&output->delay_mutex);
@@ -1487,6 +1487,52 @@ static inline void apply_interleaved_packet_offset(struct obs_output *output, st
 	 * nothing we can really do about that), but it will always at least be
 	 * within a 23ish millisecond threshold (at least for AAC) */
 	out->dts_usec = packet_dts_usec(out);
+}
+
+/* A companion MKA on an A/V graph has no video packet to cross the
+ * threshold. Dispatch EOF after all mixes, outside the connection and
+ * enumeration locks. Destruction is already joined by Recorder cleanup. */
+struct vg_mux_end {
+	long epoch;
+	uint64_t cut;
+	bool failed;
+	obs_output_t *output;
+};
+
+static void vg_mux_end_task(void *param)
+{
+	struct vg_mux_end *end = param;
+	obs_output_t *out = end->output;
+	if (active(out) && out->vg_epoch == end->epoch && stopping(out)) {
+		calldata_t cd = {0};
+		calldata_set_int(&cd, "cut", end->cut);
+		calldata_set_bool(&cd, "failed", end->failed);
+		if (!proc_handler_call(out->context.procs, "vg_lab_mka_eof", &cd))
+			obs_output_signal_stop(out, OBS_OUTPUT_ENCODE_ERROR);
+		calldata_free(&cd);
+	}
+	obs_output_release(out);
+	bfree(end);
+}
+
+static bool vg_queue_mux_end(void *param, obs_output_t *out)
+{
+	const struct vg_mux_end *end = param;
+	if (out->vg_epoch == end->epoch && !flag_video(out) && active(out) && stopping(out)) {
+		obs_output_t *ref = obs_output_get_ref(out);
+		if (ref) {
+			struct vg_mux_end *task = bmemdup(end, sizeof(*end));
+			task->output = ref;
+			obs_queue_task(OBS_TASK_DESTROY, vg_mux_end_task, task, false);
+		}
+	}
+	return true;
+}
+
+void vg_audio_only_eof(long epoch, uint64_t cut, bool failed)
+{
+	struct vg_mux_end end = {.epoch = epoch, .cut = cut, .failed = failed};
+	obs_enum_outputs(vg_queue_mux_end, &end);
 }
 
 static inline bool has_higher_opposing_ts(struct obs_output *output, struct encoder_packet *packet)
