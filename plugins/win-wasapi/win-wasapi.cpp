@@ -26,6 +26,10 @@
 #include "process-loopback.hpp"
 #include "wasapi-observation.hpp"
 
+#define VGDX_STREAM L"capture"
+#define VGDX_CAPACITY 32768
+#include "../../libobs/obs-vg-trace.h"
+
 using namespace std;
 
 #define OPT_DEVICE_ID "device_id"
@@ -880,6 +884,8 @@ void WASAPISource::Initialize()
 	}
 
 	++capture_generation;
+	VGDX("device", source, process_id, capture_generation, sampleRate, useDeviceTiming, 0, 0, 0, 0);
+	VGDX(obs_source_get_name(source), source, process_id, capture_generation, 0, 0, 0, 0, 0, 0);
 	submitted_process_pcm = false;
 	observation = {};
 	observedFrames.store(0);
@@ -1049,6 +1055,7 @@ bool WASAPISource::ProcessCaptureData()
 			return false;
 		}
 
+		VGDX("get", source, ts, pos, frames, flags, sampleRate, capture_generation, process_id, 0);
 		if (processTarget && !processTarget->Alive()) {
 			capture->ReleaseBuffer(frames);
 			return false;
@@ -1085,6 +1092,7 @@ bool WASAPISource::ProcessCaptureData()
 				data.timestamp -= util_mul_div64(frames, UINT64_C(1000000000), sampleRate);
 		}
 
+		VGDX("offer", source, ts, pos, data.timestamp, frames, flags, capture_generation, process_id, 0);
 		if (reroute_target) {
 			obs_source_t *target = obs_weak_source_get_source(reroute_target);
 

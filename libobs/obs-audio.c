@@ -17,6 +17,11 @@
 
 #include <inttypes.h>
 #include "obs-internal.h"
+
+#define VGDX_STREAM L"mixer"
+#define VGDX_CAPACITY 32768
+#include "obs-vg-trace.h"
+
 #include "obs-vg-pump.h"
 #include "util/util_uint64.h"
 
@@ -804,8 +809,17 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 
 			pthread_mutex_lock(&source->audio_buf_mutex);
 
-			if (source->audio_output_buf[0][0] && source->audio_ts)
+			if (source->audio_output_buf[0][0] && source->audio_ts) {
 				mix_audio(mixes, source, channels, sample_rate, &ts);
+				if (audio->drain.rendering && channels == 2) {
+					const uint32_t count = audio->drain.frames;
+					for (size_t m = 0; m < MAX_AUDIO_MIXES; ++m)
+						if ((source->audio_mixers & mixers) & (1u << m))
+							VGDX("mix", source, ts.start, m, count, source->audio_ts,
+							     vgdx_sample(mixes[m].data[0], mixes[m].data[1], count),
+							     vgdx_sample(mixes[m].data[0], mixes[m].data[1], count ? count - 1 : 0), 0, 0);
+				}
+			}
 
 			pthread_mutex_unlock(&source->audio_buf_mutex);
 		}
@@ -832,6 +846,8 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 		if (races && races->active)
 			vg_pcm_race_retire(races->active, source->audio_input_buf, source->audio_ts, ts.start, ts.end,
 					   source->audio_pending, audio->buffering_wait_ticks != 0);
+		VGDX("retire", source, ts.start, ts.end, source->audio_ts, source->audio_input_buf[0].size / sizeof(float),
+		     source->audio_pending, audio->buffering_wait_ticks, source->audio_mixers, audio->drain.rendering);
 		discard_audio(audio, source, channels, sample_rate, &ts);
 		if (o)
 			o->after = source->audio_input_buf[0].size / sizeof(float);
@@ -926,6 +942,7 @@ bool vg_audio_tick(audio_t *clock, uint64_t origin, uint64_t start, uint64_t end
 	if (!os_atomic_compare_swap_long(&d->phase, VG_ARMED, VG_RENDER))
 		return true;
 
+	VGDX("render", d, origin, start, end, d->cut, d->next, 0, 0, 0);
 	if (d->next < d->cut)
 		d->failed = true;
 	const size_t n = a->buffered_timestamps.size / sizeof(struct ts_info);
@@ -936,6 +953,7 @@ bool vg_audio_tick(audio_t *clock, uint64_t origin, uint64_t start, uint64_t end
 		struct ts_info ts;
 		deque_peek_front(&a->buffered_timestamps, &ts, sizeof(ts));
 		d->frames = vg_grid_prefix(origin, ts.start, d->cut);
+		VGDX("block", d, origin, ts.start, ts.end, d->cut, d->frames, a->buffering_wait_ticks, i, n);
 		if (!d->frames || a->buffering_wait_ticks) {
 			if (a->buffering_wait_ticks)
 				--a->buffering_wait_ticks;
@@ -961,9 +979,11 @@ bool vg_audio_tick(audio_t *clock, uint64_t origin, uint64_t start, uint64_t end
 	     " heldNs=%" PRIu64 " publishedNs=%" PRIu64 " discontinuities=%" PRIu64 " failed=%d",
 	     epoch, d->cut, os_gettime_ns(), n, sent, d->frames, r->held_ns, r->published_ns,
 	     r->discontinuities, (int)d->failed);
+	VGDX("pcmEnd", d, sent, n, d->frames, r->held_ns, r->published_ns, a->total_buffering_ticks, d->failed, 0);
 	if (!vg_audio_eof(clock))
 		d->failed = true;
 	vg_audio_only_eof(epoch, d->cut, d->failed);
 	os_atomic_set_long(&d->phase, VG_DONE);
+	VGDX("done", d, d->cut, d->failed, 0, 0, 0, 0, 0, 0);
 	return true;
 }

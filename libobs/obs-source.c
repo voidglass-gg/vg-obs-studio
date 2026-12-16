@@ -31,6 +31,10 @@
 #include "obs.h"
 #include "obs-internal.h"
 
+#define VGDX_STREAM L"source"
+#define VGDX_CAPACITY 65536
+#include "obs-vg-trace.h"
+
 #define get_weak(source) ((obs_weak_source_t *)source->context.control)
 
 static bool filter_compatible(obs_source_t *source, obs_source_t *filter);
@@ -1676,6 +1680,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 			 * A colliding packet is explicitly lost. The first accepted
 			 * packet must establish its own timestamp, without smoothing. */
 			if (source->audio_input_buf[0].size) {
+				VGDX("collision", source, data->timestamp, data->frames, 0, 0, 0, 0, 0, 0);
 				source->vg_rejected += data->frames;
 				pthread_mutex_unlock(&source->audio_buf_mutex);
 				return;
@@ -1729,6 +1734,8 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 		const long phase = os_atomic_load_long(&d->phase);
 		if (source->vg_epoch != os_atomic_load_long(&d->epoch) || phase == VG_IDLE || phase >= VG_RENDER ||
 		    (phase >= VG_CLOSING && os_gettime_ns() >= d->cut + VG_DRAIN_NS)) {
+			VGDX("refuse", source, data->timestamp, in.timestamp, in.frames, phase,
+			     source->audio_ts, source->audio_input_buf[0].size / sizeof(float), 0, 0);
 			if (phase >= VG_CLOSING && in.timestamp >= d->cut)
 				source->vg_late += in.frames;
 			else
@@ -1796,6 +1803,10 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 			if (in.timestamp >= cut || cut - in.timestamp < conv_frames_to_time(sample_rate, in.frames)) {
 				const uint32_t keep = in.timestamp >= cut ? 0 :
 					(uint32_t)(((cut - in.timestamp) * sample_rate + 999999999) / 1000000000ULL);
+				VGDX("trim", source, data->timestamp, in.timestamp, in.frames, keep,
+				     source->audio_ts, source->audio_input_buf[0].size / sizeof(float),
+				     vgdx_sample(in.data[0], in.data[1], keep),
+				     keep < in.frames ? vgdx_sample(in.data[0], in.data[1], (size_t)keep + 1) : 0);
 				source->vg_late += in.frames - keep;
 				in.frames = keep;
 			}
@@ -1809,6 +1820,9 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 		else
 			source_output_audio_place(source, &in);
 
+		VGDX("place", source, data->timestamp, in.timestamp, in.frames, push_back,
+		     source->audio_ts, source->audio_input_buf[0].size / sizeof(float),
+		     vgdx_sample(in.data[0], in.data[1], in.frames), source->vg_expired);
 		if (source->pcm_races && (source->pcm_races->active || source->pcm_races->awaiting ||
 					   (source->pcm_races->reserve.start_ns && !source->pcm_races->reserve.read_ns)))
 			vg_pcm_race_arrival(source->pcm_races, source->audio_input_buf, source->audio_ts, data->timestamp,
@@ -5606,6 +5620,7 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 		const bool expired = source->process_tail.enabled && obs->audio.vg_reserve.held_ns &&
 				     !source->process_tail.sealed && !offset && have < need;
 		if (d->rendering || expired) {
+			VGDX("read", source, mix_start, source->audio_ts, frames, offset, need, have, frozen, d->rendering);
 			if (d->rendering)
 				source->vg_terminal += have < need ? have : need;
 			if (have < need) {
@@ -5657,6 +5672,12 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 				memset(source->audio_output_buf[0][ch] + frozen, 0, (last - frozen) * sizeof(float));
 		}
 	}
+
+	if (d->rendering && d->frames <= AUDIO_OUTPUT_FRAMES && channels == 2)
+		VGDX("peek", source, mix_start, d->frames, source->process_tail.rendered / sizeof(float),
+		     source->audio_mixers, vgdx_sample(source->audio_output_buf[0][0], source->audio_output_buf[0][1], d->frames),
+		     vgdx_sample(source->audio_output_buf[0][0], source->audio_output_buf[0][1], d->frames ? d->frames - 1 : 0),
+		     source->vg_missing, source->vg_terminal);
 
 	if (o && o->start_ns == mix_start && o->read_ns) {
 		o->real = (source->process_tail.rendered ? source->process_tail.rendered : size) / sizeof(float);

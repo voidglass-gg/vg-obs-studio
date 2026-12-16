@@ -22,6 +22,11 @@
 #include "graphics/math-extra.h"
 #include "obs.h"
 #include "obs-internal.h"
+
+#define VGDX_STREAM L"queue"
+#define VGDX_CAPACITY 65536
+#include "obs-vg-trace.h"
+
 #include "obs-av1.h"
 #include "obs-video-resume.h"
 
@@ -1782,6 +1787,8 @@ static inline void deliver_interleaved(struct obs_output *output, size_t index)
 	struct encoder_packet_time ept_local = {0};
 	bool found_ept = false;
 
+	VGDX("out", output, out.encoder, out.type, out.pts, out.sys_dts_usec, out.dts_usec,
+	     output->interleaved_packets.num, index, out.track_idx);
 	da_erase(output->interleaved_packets, index);
 
 	if (out.type == OBS_ENCODER_VIDEO) {
@@ -1861,6 +1868,7 @@ static inline void send_interleaved(struct obs_output *output)
 		const long phase = os_atomic_load_long(&d->phase);
 		if (output->vg_epoch == os_atomic_load_long(&d->epoch) && phase >= VG_CLOSING &&
 		    front->sys_dts_usec >= (int64_t)(d->cut / 1000)) {
+			VGDX("front", output, phase, front->sys_dts_usec, d->cut, output->interleaved_packets.num, 0, 0, 0, 0);
 			if (phase != VG_DONE)
 				return;
 			size_t sent = 0;
@@ -2391,6 +2399,8 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 		check_received(output, packet);
 
 	insert_interleaved_packet(output, &out);
+	VGDX("in", output, out.encoder, out.type, out.pts, out.sys_dts_usec, out.dts_usec,
+	     output->interleaved_packets.num, os_atomic_load_long(&obs->audio.drain.phase), out.track_idx);
 
 	received_video = true;
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
@@ -2413,6 +2423,10 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 			set_higher_ts(output, &out);
 
 			size_t streamable = count_streamable_frames(output);
+			VGDX("eligible", output, streamable, output->interleaver_max_batch_size,
+			     output->highest_audio_ts, output->highest_video_ts[0], output->interleaved_packets.num,
+			     output->interleaved_packets.array[0].sys_dts_usec, output->interleaved_packets.array[0].type,
+			     os_atomic_load_long(&obs->audio.drain.phase));
 			if (streamable) {
 				send_interleaved(output);
 
@@ -2434,6 +2448,8 @@ static void default_encoded_callback(void *param, struct encoder_packet *packet,
 
 	if (data_active(output)) {
 		packet->track_idx = get_encoder_index(output, packet);
+		VGDX("direct", output, packet->encoder, packet->type, packet->pts, packet->sys_dts_usec,
+		     packet->dts_usec, 0, 0, packet->track_idx);
 
 		if (packet->type == OBS_ENCODER_VIDEO)
 			notify_packet_callbacks(output, packet, packet_time);

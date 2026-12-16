@@ -17,6 +17,11 @@
 
 #include "obs.h"
 #include "obs-internal.h"
+
+#define VGDX_STREAM L"encoder"
+#define VGDX_CAPACITY 65536
+#include "obs-vg-trace.h"
+
 #include "obs-temporal-history.h"
 #include "obs-audio-cut.h"
 #include "obs-pcm-edge.h"
@@ -1984,6 +1989,10 @@ static bool send_audio_frames(struct obs_encoder *encoder, size_t frames)
 
 	enc_frame.frames = (uint32_t)frames;
 	enc_frame.pts = encoder->cur_pts;
+	if (encoder->planes == 2 && encoder->blocksize == sizeof(float))
+		VGDX("submit", encoder, encoder->mixer_idx, enc_frame.pts, frames,
+		     vgdx_sample(enc_frame.data[0], enc_frame.data[1], frames),
+		     vgdx_sample(enc_frame.data[0], enc_frame.data[1], frames ? frames - 1 : 0), 0, 0, 0);
 
 	if (encoder->pcm_probe)
 		vg_pcm_block(encoder, &encoder->pcm_probe->aac, enc_frame.data, enc_frame.frames, 0, enc_frame.pts);
@@ -2017,6 +2026,7 @@ bool vg_encoder_eof(audio_output_callback_t callback, void *param)
 		bool received = false;
 		bool ok = enc->info.encode(enc->context.data, NULL, &pkt, &received);
 		send_off_encoder_packet(enc, ok, received, &pkt);
+		VGDX("flushed", enc, ok, received, i, enc->cur_pts, tail, 0, 0, 0);
 		if (!ok)
 			return false;
 		if (!received) {
@@ -2120,6 +2130,10 @@ static void receive_audio(void *param, size_t mix_idx, struct audio_data *in)
 
 	struct obs_encoder *encoder = param;
 	struct audio_data audio = *in;
+	if (encoder->planes == 2 && encoder->blocksize == sizeof(float))
+		VGDX("pcm", encoder, mix_idx, in->timestamp, in->frames, encoder->cur_pts,
+		     vgdx_sample(in->data[0], in->data[1], in->frames),
+		     vgdx_sample(in->data[0], in->data[1], in->frames ? in->frames - 1 : 0), 0, 0);
 	if (encoder->pcm_probe)
 		vg_pcm_block(encoder, &encoder->pcm_probe->mix, in->data, in->frames, in->timestamp, -1);
 	struct obs_pcm_provenance_pool *provenance =

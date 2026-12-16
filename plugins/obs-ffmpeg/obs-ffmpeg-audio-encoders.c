@@ -29,6 +29,10 @@
 #include "obs-ffmpeg-formats.h"
 #include "obs-ffmpeg-compat.h"
 
+#define VGDX_STREAM L"aac"
+#define VGDX_CAPACITY 32768
+#include "../../libobs/obs-vg-trace.h"
+
 #define do_log(level, format, ...) \
 	blog(level, "[FFmpeg %s encoder: '%s'] " format, enc->type, obs_encoder_get_name(enc->encoder), ##__VA_ARGS__)
 
@@ -357,6 +361,9 @@ static bool receive_packet(struct enc_encoder *enc, struct encoder_packet *packe
 
 	got_packet = (ret == 0);
 
+	if (enc->draining)
+		VGDX(ret == AVERROR_EOF ? "eof" : "receive", enc->encoder, ret, avpacket.pts,
+		     avpacket.dts, avpacket.size, enc->total_samples, 0, 0, 0);
 	if (ret == AVERROR_EOF || (!enc->draining && ret == AVERROR(EAGAIN)))
 		ret = 0;
 	if (ret < 0) {
@@ -408,7 +415,11 @@ static bool enc_encode(void *data, struct encoder_frame *frame, struct encoder_p
 	if (!frame) {
 		if (enc->context->codec_id != AV_CODEC_ID_AAC)
 			return false;
+		if (!enc->draining)
+			VGDX("flush", enc->encoder, enc->total_samples, 0, 0, 0, 0, 0, 0, 0);
 		const int ret = enc->draining ? 0 : avcodec_send_frame(enc->context, NULL);
+		if (!enc->draining)
+			VGDX("flushAck", enc->encoder, ret, 0, 0, 0, 0, 0, 0, 0);
 		enc->draining = true;
 		return receive_packet(enc, packet, received_packet, ret);
 	}
@@ -434,6 +445,10 @@ static bool enc_encode(void *data, struct encoder_frame *frame, struct encoder_p
 	}
 	enc->total_samples += samples;
 	ret = avcodec_send_frame(enc->context, enc->aframe);
+	if (enc->context->codec_id == AV_CODEC_ID_AAC && channels == 2 && enc->audio_planes == 2 && enc->audio_size == sizeof(float))
+		VGDX("sent", enc->encoder, enc->total_samples, samples, ret,
+		     vgdx_sample(enc->aframe->extended_data[0], enc->aframe->extended_data[1], (size_t)samples),
+		     vgdx_sample(enc->aframe->extended_data[0], enc->aframe->extended_data[1], samples > 1 ? (size_t)samples - 1 : 0), 0, 0, 0);
 	return receive_packet(enc, packet, received_packet, ret);
 }
 

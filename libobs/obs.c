@@ -24,6 +24,10 @@
 #include "obs.h"
 #include "obs-internal.h"
 
+#define VGDX_STREAM L"graph"
+#define VGDX_CAPACITY 128
+#include "obs-vg-trace.h"
+
 struct obs_core *obs = NULL;
 
 static THREAD_LOCAL bool is_ui_thread = false;
@@ -1640,6 +1644,7 @@ static void vg_graph_command(void *unused, calldata_t *cd)
 			d->failed = false;
 			os_atomic_set_long(&d->epoch, ++obs->vg_last_epoch);
 			os_atomic_set_long(&d->phase, VG_OPEN);
+			VGDX("open", d, d->epoch, 0, 0, 0, 0, 0, 0, 0);
 			ok = true;
 		}
 	} else if (epoch > 0 && epoch == os_atomic_load_long(&d->epoch) && phase != VG_IDLE) {
@@ -1647,15 +1652,18 @@ static void vg_graph_command(void *unused, calldata_t *cd)
 			if (phase == VG_OPEN) {
 				d->cut = os_gettime_ns();
 				os_atomic_set_long(&d->phase, VG_CLOSING);
+				VGDX("cut", d, epoch, d->cut, 0, 0, 0, 0, 0, 0);
 			}
 			ok = true;
 		} else if (strcmp(op, "arm") == 0 && phase >= VG_CLOSING) {
 			if (phase == VG_CLOSING)
 				os_atomic_set_long(&d->phase, VG_ARMED);
+			VGDX("arm", d, epoch, d->cut, 0, 0, 0, 0, 0, 0);
 			ok = true;
 		} else if (strcmp(op, "poll") == 0) {
 			ok = true;
 		} else if (strcmp(op, "release") == 0 && (phase == VG_OPEN || phase == VG_DONE)) {
+			VGDX("release", d, epoch, d->cut, d->failed, 0, 0, 0, 0, 0);
 			/* OPEN is the uncommitted option cleanup path. */
 			os_atomic_set_long(&d->phase, VG_IDLE);
 			os_atomic_set_long(&d->epoch, 0);
