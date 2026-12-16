@@ -150,7 +150,7 @@ static int delayed_resume(void)
 		struct audio_data data = {.frames = frames, .timestamp = base};
 		struct obs_audio_cut cut = obs_cut_encoder_audio(&data, rate, sizeof(float), &start, &end,
 									 previous, &history);
-		CHECK(data.frames == (scenario == 1 ? frames : 144) && data.timestamp == base - previous);
+		CHECK(data.frames == (uint32_t)(scenario == 1 ? frames : 144) && data.timestamp == base - previous);
 		CHECK(cut.pause_ns == open && !cut.resume_ns && history.applied_pause == open);
 		data = (struct audio_data){.frames = frames, .timestamp = next};
 		end = close;
@@ -162,7 +162,7 @@ static int delayed_resume(void)
 			CHECK(history.rows[2].kind == VG_CONTROL_BREAK);
 		} else {
 			CHECK(!cut.missed_resume && cut.resume_ns == close && !data.frames);
-			CHECK(cut.tail.frames == (scenario == 1 ? frames : frames - 144));
+			CHECK(cut.tail.frames == (uint32_t)(scenario == 1 ? frames : frames - 144));
 			CHECK(cut.tail.timestamp == open - previous && history.rows[2].kind == VG_CONTROL_RESUME);
 		}
 	}
