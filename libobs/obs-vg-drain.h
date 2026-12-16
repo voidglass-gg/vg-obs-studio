@@ -29,7 +29,7 @@ static inline uint32_t vg_before_cut(uint64_t start, uint64_t cut)
 		return 0;
 	if (cut - start >= VG_DRAIN_NS)
 		return 1024;
-	return (uint32_t)(1 + (cut - start - 1) * 48000 / 1000000000);
+	return (uint32_t)(((cut - start) * 48000 + 999999999) / 1000000000);
 }
 
 /* Remainder of the original 48 kHz clock at the start of this block. */

@@ -1795,7 +1795,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 			const uint64_t cut = obs->audio.drain.cut;
 			if (in.timestamp >= cut || cut - in.timestamp < conv_frames_to_time(sample_rate, in.frames)) {
 				const uint32_t keep = in.timestamp >= cut ? 0 :
-					(uint32_t)(1 + (cut - in.timestamp - 1) * sample_rate / 1000000000ULL);
+					(uint32_t)(((cut - in.timestamp) * sample_rate + 999999999) / 1000000000ULL);
 				source->vg_late += in.frames - keep;
 				in.frames = keep;
 			}
