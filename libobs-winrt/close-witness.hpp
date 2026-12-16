@@ -4,18 +4,24 @@
 #include <atomic>
 #include <cstdint>
 #include <cstddef>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
 namespace wgc {
 
+enum class CloseOrigin : uint64_t { Other, Free, ThreadStop, DeviceLoss, WindowLost, PollError, Rebuild, StartError, Count };
+constexpr std::array<const char *, static_cast<size_t>(CloseOrigin::Count)> close_origin_names{
+	"other", "capture.free", "thread.stop", "device.loss", "window.lost", "poll.error", "rebuild", "start.error"
+};
+
 enum class CloseStep : uint64_t {
-	Retire, Worker, PoolClose, PoolRelease, SessionClose, SessionRelease,
+	Retire, Worker, DelayBegin, DelayEnd, PoolClose, PoolRelease, SessionClose, SessionRelease,
 	Device, Context, Dxgi, Inspectable, Factory, Interop, Access, Released, Count
 };
 
 constexpr std::array<const char *, static_cast<size_t>(CloseStep::Count)> close_step_names{
-	"retire", "worker", "pool.close", "pool.release", "session.close", "session.release",
+	"retire", "worker", "delay.begin", "delay.end", "pool.close", "pool.release", "session.close", "session.release",
 	"device.release", "context.release", "dxgi.release", "inspectable.release",
 	"factory.release", "interop.release", "access.release", "references.released"
 };
@@ -27,26 +33,30 @@ class CloseWitness {
 	static_assert(std::atomic<uint64_t>::is_always_lock_free);
 	using Clock = uint64_t (*)() noexcept;
 	Clock clock_ = nullptr;
-	std::atomic<uint64_t> revision_{0}, ticket_{0}, generation_{0}, step_{0};
+	std::atomic<uint64_t> revision_{0}, ticket_{0}, generation_{0}, step_{0}, origin_{0};
 	std::array<std::atomic<uint64_t>, close_step_names.size()> ticks_{};
 
 public:
 	struct Snapshot {
 		uint64_t ticket = 0, generation = 0;
 		CloseStep step = CloseStep::Retire;
+		CloseOrigin origin = CloseOrigin::Other;
 		std::array<uint64_t, close_step_names.size()> ticks{};
 	};
 
 	// Only before the next worker starts, after the previous Join.
 	void Reset() noexcept { ticket_.store(0); }
 
-	void Begin(uint64_t ticket, uint64_t generation, Clock clock) noexcept
+	uint64_t Ticket() const noexcept { return ticket_.load(); }
+
+	void Begin(uint64_t ticket, uint64_t generation, Clock clock, CloseOrigin origin = CloseOrigin::Other) noexcept
 	{
 		const auto now = clock();
 		clock_ = clock;
 		++revision_;
 		ticket_.store(ticket);
 		generation_.store(generation);
+		origin_.store(static_cast<uint64_t>(origin));
 		step_.store(0);
 		for (auto &t : ticks_)
 			t.store(0);
@@ -73,6 +83,7 @@ public:
 		Snapshot copy;
 		copy.ticket = ticket_.load();
 		copy.generation = generation_.load();
+		copy.origin = static_cast<CloseOrigin>(origin_.load());
 		copy.step = static_cast<CloseStep>(step_.load());
 		for (size_t i = 0; i < ticks_.size(); ++i)
 			copy.ticks[i] = ticks_[i].load();
@@ -80,6 +91,44 @@ public:
 			return false;
 		out = copy;
 		return true;
+	}
+};
+
+// Diagnostic only. Arm before Start, after any previous Join. A decimal ticket
+// selects ONE retirement, even if a slot is reused. The delay is not configurable.
+class CloseDelay {
+	std::atomic<uint64_t> selected_{0}, applied_{0};
+
+public:
+	static constexpr uint32_t milliseconds = 6500;
+	void Arm(bool observing, std::string_view text) noexcept
+	{
+		selected_.store(0);
+		applied_.store(0);
+		if (!observing || text.empty() || text.size() > 10 || text.front() == '0')
+			return;
+		uint64_t ticket = 0;
+		for (char c : text) {
+			if (c < '0' || c > '9')
+				return;
+			ticket = ticket * 10 + static_cast<unsigned>(c - '0');
+		}
+		if (ticket <= UINT32_MAX)
+			selected_.store(ticket);
+	}
+	uint64_t Selected() const noexcept { return selected_.load(); }
+	bool Applied() const noexcept { return applied_.load() != 0; }
+
+	// The queue has already left its mutex before invoking the worker policy.
+	template<class Wait> void BeforeClose(CloseWitness &witness, Wait wait) noexcept
+	{
+		static_assert(std::is_nothrow_invocable_v<Wait, uint32_t>);
+		const auto target = Selected();
+		if (!target || target != witness.Ticket() || applied_.exchange(1))
+			return;
+		witness.Enter(CloseStep::DelayBegin);
+		wait(milliseconds);
+		witness.Enter(CloseStep::DelayEnd);
 	}
 };
 
