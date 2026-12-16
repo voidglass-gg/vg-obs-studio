@@ -553,6 +553,16 @@ void obs_output_stop(obs_output_t *output)
 		struct vg_drain *d = &obs->audio.drain;
 		const bool common = output->vg_epoch && output->vg_epoch == os_atomic_load_long(&d->epoch) &&
 				    os_atomic_load_long(&d->phase) >= VG_CLOSING;
+		if (common) {
+			calldata_t cd = {0};
+			calldata_set_int(&cd, "cut", d->cut);
+			bool bound = proc_handler_call(output->context.procs, "vg_lab_mux_cut", &cd);
+			calldata_free(&cd);
+			if (!bound) {
+				obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
+				return;
+			}
+		}
 		obs_output_actual_stop(output, false, common ? d->cut : os_gettime_ns());
 	}
 }
@@ -1766,13 +1776,13 @@ static void notify_packet_callbacks(struct obs_output *output, struct encoder_pa
 	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
 }
 
-static inline void send_interleaved(struct obs_output *output)
+static inline void deliver_interleaved(struct obs_output *output, size_t index)
 {
-	struct encoder_packet out = output->interleaved_packets.array[0];
+	struct encoder_packet out = output->interleaved_packets.array[index];
 	struct encoder_packet_time ept_local = {0};
 	bool found_ept = false;
 
-	da_erase(output->interleaved_packets, 0);
+	da_erase(output->interleaved_packets, index);
 
 	if (out.type == OBS_ENCODER_VIDEO) {
 		output->total_frames++;
@@ -1836,6 +1846,36 @@ static inline void send_interleaved(struct obs_output *output)
 
 	output->info.encoded_packet(output->context.data, &out);
 	obs_encoder_packet_release(&out);
+}
+
+static inline void send_interleaved(struct obs_output *output)
+{
+	/* A reordered video stream can reach its system STOP threshold
+	 * before the last AAC units in relative DTS order. The threshold
+	 * packet is a stop signal, never a payload. Hold it until all AAC
+	 * sends returned, then deliver the remaining audio in queue order
+	 * before forwarding that real signal. Never retime either stream. */
+	struct encoder_packet *front = output->interleaved_packets.array;
+	if (output->vg_epoch && front->type == OBS_ENCODER_VIDEO && stopping(output)) {
+		struct vg_drain *d = &obs->audio.drain;
+		const long phase = os_atomic_load_long(&d->phase);
+		if (output->vg_epoch == os_atomic_load_long(&d->epoch) && phase >= VG_CLOSING &&
+		    front->sys_dts_usec >= (int64_t)(d->cut / 1000)) {
+			if (phase != VG_DONE)
+				return;
+			size_t sent = 0;
+			for (size_t i = 1; i < output->interleaved_packets.num;) {
+				if (output->interleaved_packets.array[i].type != OBS_ENCODER_AUDIO) {
+					++i;
+					continue;
+				}
+				deliver_interleaved(output, i);
+				++sent;
+			}
+			blog(LOG_INFO, "[VGDrain.interleave] epoch=%ld sent=%zu", output->vg_epoch, sent);
+		}
+	}
+	deliver_interleaved(output, 0);
 }
 
 static inline void set_higher_ts(struct obs_output *output, struct encoder_packet *packet)

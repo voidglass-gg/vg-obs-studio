@@ -16,7 +16,7 @@ struct vg_drain {
 	bool failed;
 	/* The rest belongs to the audio thread, including during STOP. */
 	long observed;
-	uint64_t next, next_end;
+	uint64_t next;
 	bool rendering;
 	uint32_t frames;
 };

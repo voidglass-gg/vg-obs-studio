@@ -21,7 +21,9 @@
 #include <util/dstr.h>
 #include <obs-module.h>
 
+#include <inttypes.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/sha.h>
 #include <libavformat/avformat.h>
 
 #include "obs-ffmpeg-formats.h"
@@ -377,6 +379,24 @@ static bool receive_packet(struct enc_encoder *enc, struct encoder_packet *packe
 	packet->keyframe = true;
 	packet->timebase_num = 1;
 	packet->timebase_den = (int32_t)enc->context->sample_rate;
+	if (enc->draining && enc->encoder) {
+		struct AVSHA *sha = av_sha_alloc();
+		if (sha) {
+			uint8_t hash[32];
+			char hex[65];
+			av_sha_init(sha, 256);
+			av_sha_update(sha, packet->data, packet->size);
+			av_sha_final(sha, hash);
+			av_free(sha);
+			for (size_t i = 0; i < sizeof(hash); ++i) {
+				hex[2 * i] = "0123456789abcdef"[hash[i] >> 4];
+				hex[2 * i + 1] = "0123456789abcdef"[hash[i] & 15];
+			}
+			hex[64] = 0;
+			blog(LOG_INFO, "[VGDrain.unit] encoder=%p pts=%" PRId64 " bytes=%zu sha=%s",
+			     (void *)enc->encoder, packet->pts, packet->size, hex);
+		}
+	}
 	av_packet_unref(&avpacket);
 	return true;
 }

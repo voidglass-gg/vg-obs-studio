@@ -325,6 +325,21 @@ static bool proof_uuid(const char *text, uint8_t bytes[16])
 }
 #endif
 
+static void vg_bind_cut(void *data, calldata_t *cd)
+{
+	struct ffmpeg_muxer *stream = data;
+	stream->vg_pcm_cut_us = calldata_int(cd, "cut") / 1000;
+}
+
+static bool vg_bounded_aac(const struct ffmpeg_muxer *stream, const struct encoder_packet *packet)
+{
+	/* System DTS includes priming. The graph already clipped the PCM
+	 * before sending these units. Only video or the companion EOF may
+	 * close this mux, including for a short final AAC frame. */
+	return packet->type == OBS_ENCODER_AUDIO && stream->vg_pcm_cut_us &&
+	       stream->vg_pcm_cut_us == stream->stop_ts;
+}
+
 static void vg_mka_eof(void *data, calldata_t *cd)
 {
 	struct ffmpeg_muxer *stream = data;
@@ -391,8 +406,11 @@ observation_configured:;
 
 #ifdef _WIN32
 	char lab[2];
-	if (stream->audio_only && GetEnvironmentVariableA("VOIDGLASS_LAB_RESERVE", lab, sizeof lab) == 1 && lab[0] == '1')
-		proc_handler_add(ph, "void vg_lab_mka_eof(int cut, bool failed)", vg_mka_eof, stream);
+	if (GetEnvironmentVariableA("VOIDGLASS_LAB_RESERVE", lab, sizeof lab) == 1 && lab[0] == '1') {
+		proc_handler_add(ph, "void vg_lab_mux_cut(int cut)", vg_bind_cut, stream);
+		if (stream->audio_only)
+			proc_handler_add(ph, "void vg_lab_mka_eof(int cut, bool failed)", vg_mka_eof, stream);
+	}
 	if (!stream->is_network && (stream->audio_only || obs_data_get_bool(settings, "voidglass_exclusive"))) {
 		char *name = os_generate_uuid();
 		HANDLE event = CreateEventA(NULL, TRUE, FALSE, name);
@@ -1648,7 +1666,7 @@ static void ffmpeg_mux_data(void *data, struct encoder_packet *packet)
 
 	/* Close the waiting helper without creating a header-only MKA when
 	 * the stop cutoff precedes the first AAC packet. */
-	if (stream->audio_only && !stream->sent_headers && stopping(stream) &&
+	if (stream->audio_only && !stream->sent_headers && stopping(stream) && !vg_bounded_aac(stream, packet) &&
 	    packet->sys_dts_usec >= stream->stop_ts) {
 		deactivate(stream, 0);
 		return;
@@ -1694,7 +1712,7 @@ static void ffmpeg_mux_data(void *data, struct encoder_packet *packet)
 	}
 
 	if (stopping(stream)) {
-		if (packet->sys_dts_usec >= stream->stop_ts) {
+		if (packet->sys_dts_usec >= stream->stop_ts && !vg_bounded_aac(stream, packet)) {
 			deactivate(stream, 0);
 			return;
 		}

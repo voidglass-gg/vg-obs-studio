@@ -875,7 +875,7 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 
 /* Called on the clock thread before scheduling the next ordinary callback.
  * The graph may own T, while the clock already owns the interval following T.
- * Never advance either cursor during the bounded transit interval. */
+ * Latch only real clock intervals. Do not consume the queue during transit. */
 bool vg_audio_tick(audio_t *clock, uint64_t origin, uint64_t start, uint64_t end)
 {
 	struct obs_core_audio *a = &obs->audio;
@@ -892,7 +892,6 @@ bool vg_audio_tick(audio_t *clock, uint64_t origin, uint64_t start, uint64_t end
 	if (d->observed != epoch) {
 		d->observed = epoch;
 		d->next = start;
-		d->next_end = end;
 		deque_free(&a->buffered_timestamps);
 		a->total_buffering_ticks = 0;
 		a->buffering_wait_ticks = 0;
@@ -903,29 +902,32 @@ bool vg_audio_tick(audio_t *clock, uint64_t origin, uint64_t start, uint64_t end
 	}
 	if (phase == VG_OPEN) {
 		d->next = end;
-		d->next_end = 0;
 		return false;
 	}
 	if (phase == VG_DONE) {
 		execute_audio_tasks();
 		return true;
 	}
-	if (!d->next_end)
-		d->next_end = end;
+	/* STOP may win the race with a late wakeup for an interval whose
+	 * end is already before C. Collect that actual interval and the
+	 * following prefix, even if the admission deadline has passed.
+	 * This never extends the producer deadline or the mixing credit. */
+	const size_t limit = a->max_buffering_ticks + 2;
+	if (d->next < d->cut && d->next == start && start < end &&
+	    a->buffered_timestamps.size / sizeof(struct ts_info) < limit) {
+		struct ts_info current = {start, end};
+		deque_push_back(&a->buffered_timestamps, &current, sizeof(current));
+		d->next = end;
+	}
 	if (phase != VG_ARMED || os_gettime_ns() < d->cut + VG_DRAIN_NS)
+		return true;
+	if (d->next < d->cut && d->next == end && a->buffered_timestamps.size / sizeof(struct ts_info) < limit)
 		return true;
 	if (!os_atomic_compare_swap_long(&d->phase, VG_ARMED, VG_RENDER))
 		return true;
 
-	/* A request made after the last callback may split the clock's
-	 * current interval. Its timestamp is from the same clock, without
-	 * fabricating a successor tick to release the held window. */
-	if (d->next < d->cut) {
-		struct ts_info last = {d->next, d->next_end};
-		deque_push_back(&a->buffered_timestamps, &last, sizeof(last));
-		if (d->cut > last.end)
-			d->failed = true;
-	}
+	if (d->next < d->cut)
+		d->failed = true;
 	const size_t n = a->buffered_timestamps.size / sizeof(struct ts_info);
 	uint64_t last_end = a->vg_reserve.last_end_ns;
 	uint32_t sent = 0;

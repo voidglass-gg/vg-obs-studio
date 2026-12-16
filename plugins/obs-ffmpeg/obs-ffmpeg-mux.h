@@ -24,6 +24,7 @@ struct ffmpeg_muxer {
 	obs_output_t *output;
 	os_process_pipe_t *pipe;
 	int64_t stop_ts;
+	int64_t vg_pcm_cut_us;
 	uint64_t total_bytes;
 	bool sent_headers;
 	volatile bool active;
