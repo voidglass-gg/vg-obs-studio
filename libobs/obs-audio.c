@@ -985,5 +985,8 @@ bool vg_audio_tick(audio_t *clock, uint64_t origin, uint64_t start, uint64_t end
 	vg_audio_only_eof(epoch, d->cut, d->failed);
 	os_atomic_set_long(&d->phase, VG_DONE);
 	VGDX("done", d, d->cut, d->failed, 0, 0, 0, 0, 0, 0);
+	/* A real threshold may have arrived before the final AAC flush. */
+	if (!d->failed)
+		vg_interleave_eof(epoch);
 	return true;
 }

@@ -1271,6 +1271,8 @@ struct obs_output {
 	int64_t audio_offsets[MAX_OUTPUT_AUDIO_ENCODERS];
 	int64_t highest_audio_ts;
 	long vg_epoch;
+	volatile long vg_dispatch; /* 0 idle, 1 queued/running, 2 terminal detached */
+	bool vg_initialized;      /* packet offsets established, under interleaved_mutex */
 	int64_t highest_video_ts[MAX_OUTPUT_VIDEO_ENCODERS];
 	pthread_t end_data_capture_thread;
 	os_event_t *stopping_event;

@@ -1781,7 +1781,43 @@ static void notify_packet_callbacks(struct obs_output *output, struct encoder_pa
 	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
 }
 
-static inline void deliver_interleaved(struct obs_output *output, size_t index)
+/* Only the Recorder's successful, committed A/V stop may transfer
+ * dispatch to the existing deferred task queue. The epoch is fixed at
+ * output creation; DONE publishes the immutable result and cutoff. */
+static bool vg_finalizing(struct obs_output *out)
+{
+	struct vg_drain *d = &obs->audio.drain;
+	return out->vg_epoch && os_atomic_load_long(&d->phase) == VG_DONE &&
+	       os_atomic_load_long(&d->epoch) == out->vg_epoch && !d->failed &&
+	       active(out) && data_active(out) && stopping(out) && !out->active_delay_ns;
+}
+
+struct vg_lock_sample {
+	uint64_t request, acquired;
+	bool task;
+};
+
+static inline void vg_enter(struct obs_output *out, struct vg_lock_sample *sample, bool task)
+{
+	sample->task = task;
+#ifdef _WIN32
+	sample->request = vgdx_on() ? os_gettime_ns() : 0;
+#else
+	sample->request = 0;
+#endif
+	pthread_mutex_lock(&out->interleaved_mutex);
+	sample->acquired = sample->request ? os_gettime_ns() : 0;
+}
+
+static inline void vg_leave(struct obs_output *out, const struct vg_lock_sample *sample)
+{
+	if (sample->request)
+		VGDX("ixLock", out, sample->task, sample->request, sample->acquired, os_gettime_ns(),
+		     out->interleaved_packets.num, 0, 0, 0);
+	pthread_mutex_unlock(&out->interleaved_mutex);
+}
+
+static inline void deliver_interleaved(struct obs_output *output, size_t index, const struct vg_lock_sample *deferred)
 {
 	struct encoder_packet out = output->interleaved_packets.array[index];
 	struct encoder_packet_time ept_local = {0};
@@ -1849,6 +1885,8 @@ static inline void deliver_interleaved(struct obs_output *output, size_t index)
 	 * each one. The caption track logic further above should
 	 * eventually migrate to the packet callback mechanism.
 	 */
+	if (deferred)
+		vg_leave(output, deferred);
 	notify_packet_callbacks(output, &out, found_ept ? &ept_local : NULL);
 
 	output->info.encoded_packet(output->context.data, &out);
@@ -1869,7 +1907,9 @@ static inline void send_interleaved(struct obs_output *output)
 		if (output->vg_epoch == os_atomic_load_long(&d->epoch) && phase >= VG_CLOSING &&
 		    front->sys_dts_usec >= (int64_t)(d->cut / 1000)) {
 			VGDX("front", output, phase, front->sys_dts_usec, d->cut, output->interleaved_packets.num, 0, 0, 0, 0);
-			if (phase != VG_DONE)
+			/* DONE can race a callback which entered before EOF. Leave
+			 * the real threshold to the queued owner on success. */
+			if (phase != VG_DONE || (!d->failed && !output->active_delay_ns))
 				return;
 			size_t sent = 0;
 			for (size_t i = 1; i < output->interleaved_packets.num;) {
@@ -1877,13 +1917,13 @@ static inline void send_interleaved(struct obs_output *output)
 					++i;
 					continue;
 				}
-				deliver_interleaved(output, i);
+				deliver_interleaved(output, i, NULL);
 				++sent;
 			}
 			blog(LOG_INFO, "[VGDrain.interleave] epoch=%ld sent=%zu", output->vg_epoch, sent);
 		}
 	}
-	deliver_interleaved(output, 0);
+	deliver_interleaved(output, 0, NULL);
 }
 
 static inline void set_higher_ts(struct obs_output *output, struct encoder_packet *packet)
@@ -2348,6 +2388,105 @@ static inline size_t count_streamable_frames(struct obs_output *output)
 	return eligible;
 }
 
+/* The stop video is a signal only. Audio sorted behind that signal was
+ * already bounded in PCM. It must still pass the ordinary opposing-DTS
+ * test, even when it is the very last unit. Never skip an unready head. */
+static bool vg_next(struct obs_output *out, size_t *index, bool *terminal)
+{
+	if (!out->vg_initialized || !out->interleaved_packets.num)
+		return false;
+
+	struct encoder_packet *p = out->interleaved_packets.array;
+	*index = 0;
+	*terminal = false;
+	if (!has_higher_opposing_ts(out, p))
+		return false;
+	if (p->type == OBS_ENCODER_VIDEO && p->sys_dts_usec >= (int64_t)(obs->audio.drain.cut / 1000)) {
+		for (size_t i = 1; i < out->interleaved_packets.num; ++i) {
+			if (!has_higher_opposing_ts(out, &p[i]))
+				return false;
+			if (p[i].type == OBS_ENCODER_AUDIO) {
+				*index = i;
+				return true;
+			}
+		}
+		*terminal = true;
+	}
+	return true;
+}
+
+static void vg_dispatch_task(void *param);
+
+static void vg_request_dispatch(struct obs_output *out)
+{
+	/* obs_queue_task can call inline on the destination thread. Always
+	 * enqueue here: a notification can itself produce another callback. */
+	if (!os_atomic_compare_swap_long(&out->vg_dispatch, 0, 1))
+		return;
+	obs_output_t *ref = obs_output_get_ref(out);
+	if (ref) {
+		VGDX("ixPost", out, out->vg_epoch, 0, 0, 0, 0, 0, 0, 0);
+		if (os_task_queue_queue_task(obs->destruction_task_thread, vg_dispatch_task, ref))
+			return;
+	}
+	os_atomic_set_long(&out->vg_dispatch, 0);
+	obs_output_release(ref);
+}
+
+static bool vg_kick_output(void *param, obs_output_t *out)
+{
+	if (out->vg_epoch == *(long *)param && flag_video(out) && flag_audio(out) && vg_finalizing(out))
+		vg_request_dispatch(out);
+	return true;
+}
+
+void vg_interleave_eof(long epoch)
+{
+	/* No interleave lock or plugin call while enumerating outputs. */
+	obs_enum_outputs(vg_kick_output, &epoch);
+}
+
+static void vg_dispatch_task(void *param)
+{
+	obs_output_t *out = param;
+	struct vg_lock_sample lock;
+	size_t sent = 0, index = 0;
+	bool terminal = false;
+
+	VGDX("ixRun", out, out->vg_epoch, 0, 0, 0, 0, 0, 0, 0);
+	vg_enter(out, &lock, true);
+	const size_t budget = vg_finalizing(out) && out->vg_initialized ? count_streamable_frames(out) : 0;
+	VGDX("ixReady", out, budget, out->interleaved_packets.num, out->highest_audio_ts,
+	     out->highest_video_ts[0], out->vg_initialized, 0, 0, 0);
+
+	/* The finite prefix at entry is our only credit. Detach exactly one
+	 * packet per step. No interleave lock during observers, pipe I/O or
+	 * helper shutdown. Recheck state and ordering after every call. */
+	while (sent < budget && vg_finalizing(out) && vg_next(out, &index, &terminal)) {
+		if (terminal)
+			os_atomic_set_long(&out->vg_dispatch, 2);
+		deliver_interleaved(out, index, &lock);
+		++sent;
+		vg_enter(out, &lock, true);
+		if (terminal)
+			break;
+	}
+
+	/* A callback during I/O only inserted its packet. Hand off once if
+	 * more became ready, never requeue an unproductive activation. */
+	bool again = false;
+	if (!terminal) {
+		os_atomic_set_long(&out->vg_dispatch, 0);
+		bool next_terminal;
+		again = sent && sent == budget && vg_finalizing(out) && vg_next(out, &index, &next_terminal);
+	}
+	VGDX("ixEnd", out, budget, sent, terminal, again, out->interleaved_packets.num, data_active(out), 0, 0);
+	if (again)
+		vg_request_dispatch(out);
+	vg_leave(out, &lock);
+	obs_output_release(out);
+}
+
 static void interleave_packets(void *data, struct encoder_packet *packet, struct encoder_packet_time *packet_time)
 {
 	struct obs_output *output = data;
@@ -2361,12 +2500,19 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 
 	packet->track_idx = get_encoder_index(output, packet);
 
-	pthread_mutex_lock(&output->interleaved_mutex);
+	struct vg_lock_sample lock;
+	vg_enter(output, &lock, false);
+	if (output->vg_epoch && !output->active_delay_ns &&
+	    (os_atomic_load_long(&output->vg_dispatch) == 2 ||
+	     (os_atomic_load_long(&obs->audio.drain.phase) == VG_DONE && !data_active(output)))) {
+		vg_leave(output, &lock);
+		return;
+	}
 
 	/* if first video frame is not a keyframe, discard until received */
 	if (packet->type == OBS_ENCODER_VIDEO && !output->received_video[packet->track_idx] && !packet->keyframe) {
 		discard_unused_audio_packets(output, packet->dts_usec);
-		pthread_mutex_unlock(&output->interleaved_mutex);
+		vg_leave(output, &lock);
 
 		if (output->active_delay_ns)
 			obs_encoder_packet_release(packet);
@@ -2416,7 +2562,11 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 				if (initialize_interleaved_packets(output)) {
 					resort_interleaved_packets(output);
 					apply_ept_offsets(output);
-					send_interleaved(output);
+					output->vg_initialized = true;
+					if (vg_finalizing(output))
+						vg_request_dispatch(output);
+					else
+						send_interleaved(output);
 				}
 			}
 		} else {
@@ -2427,7 +2577,10 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 			     output->highest_audio_ts, output->highest_video_ts[0], output->interleaved_packets.num,
 			     output->interleaved_packets.array[0].sys_dts_usec, output->interleaved_packets.array[0].type,
 			     os_atomic_load_long(&obs->audio.drain.phase));
-			if (streamable) {
+			if (vg_finalizing(output)) {
+				if (streamable)
+					vg_request_dispatch(output);
+			} else if (streamable) {
 				send_interleaved(output);
 
 				/* If we have more eligible packets queued than we normally should have,
@@ -2438,7 +2591,7 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 		}
 	}
 
-	pthread_mutex_unlock(&output->interleaved_mutex);
+	vg_leave(output, &lock);
 }
 
 static void default_encoded_callback(void *param, struct encoder_packet *packet,
@@ -2600,6 +2753,8 @@ static inline void start_raw_audio(obs_output_t *output)
 
 static void reset_packet_data(obs_output_t *output)
 {
+	output->vg_initialized = false;
+	os_atomic_set_long(&output->vg_dispatch, 0);
 	output->received_audio = false;
 	output->highest_audio_ts = 0;
 
