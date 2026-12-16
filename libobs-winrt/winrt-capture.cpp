@@ -61,6 +61,8 @@ struct window_close_bundle {
 	window_close_bundle() noexcept = default;
 };
 
+static wgc::CloseDelay close_delay;
+
 struct window_close_policy {
 	bool Initialize() noexcept
 	{
@@ -76,8 +78,10 @@ struct window_close_policy {
 	{
 		// Match the legacy pool/session teardown order. This order alone is
 		// not a bound on OS RPC; neither call runs on graphics/control.
-		if (value.witness)
+		if (value.witness) {
 			value.witness->Enter(wgc::CloseStep::Worker);
+			close_delay.BeforeClose(*value.witness, [](uint32_t ms) noexcept { Sleep(ms); });
+		}
 		close_capture_resource(value.pool, value.witness);
 		close_capture_resource(value.session, value.witness, wgc::CloseStep::SessionClose,
 				       wgc::CloseStep::SessionRelease);
@@ -103,7 +107,7 @@ static uint64_t close_tick() noexcept
 
 // At most one bounded record per slot on each of the two existing drain
 // boundaries. This runs outside graphics and queue locks, never on the worker.
-static void report_window_closes(const char *phase) noexcept
+static void report_window_closes(const char *phase, uint64_t drain_qpc) noexcept
 {
 	if (!observe_closes.load())
 		return;
@@ -129,9 +133,10 @@ static void report_window_closes(const char *phase) noexcept
 			used += static_cast<size_t>(n);
 		}
 		blog(LOG_INFO, "[VGWGC.close] phase=%s slot=%zu ticket=%" PRIu64 " generation=%" PRIu64
-			       " last=%s sampleQpc=%" PRIu64 " frequency=%" PRIu64 "%s",
+			       " last=%s sampleQpc=%" PRIu64 " frequency=%" PRIu64 " origin=%s drainQpc=%" PRIu64 "%s",
 		     phase, i, s.ticket, s.generation, wgc::close_step_names[static_cast<size_t>(s.step)],
-		     close_tick(), static_cast<uint64_t>(hz.QuadPart), history);
+		     close_tick(), static_cast<uint64_t>(hz.QuadPart), wgc::close_origin_names[static_cast<size_t>(s.origin)],
+		     drain_qpc, history);
 	}
 }
 
@@ -254,7 +259,7 @@ struct winrt_capture {
 
 	bool start_window_capture(ID3D11Device *d3d_device) noexcept;
 	void poll_frame() noexcept;
-	void close_window_capture() noexcept;
+	void close_window_capture(wgc::CloseOrigin origin = wgc::CloseOrigin::Other) noexcept;
 	bool needs_texture(uint32_t width, uint32_t height, DXGI_FORMAT pixel_format) const;
 	bool copy_texture(ID3D11Texture2D *surface, const D3D11_BOX &box, DXGI_FORMAT pixel_format);
 
@@ -367,7 +372,7 @@ struct winrt_capture {
 	}
 };
 
-void winrt_capture::close_window_capture() noexcept
+void winrt_capture::close_window_capture(wgc::CloseOrigin origin) noexcept
 {
 	rebuild_on_owner = false;
 	active = FALSE;
@@ -377,7 +382,7 @@ void winrt_capture::close_window_capture() noexcept
 	if (close_lease) {
 		auto *witness = observe_closes.load() ? &close_observations[close_lease.index] : nullptr;
 		if (witness)
-			witness->Begin(close_lease.ticket, retiring, close_tick);
+			witness->Begin(close_lease.ticket, retiring, close_tick, origin);
 		window_closes.Retire(close_lease, [&](window_close_bundle &owned) noexcept {
 			owned.witness = witness;
 			owned.pool = std::move(frame_pool);
@@ -459,7 +464,7 @@ void winrt_capture::poll_frame() noexcept
 		DWORD pid = 0;
 		const DWORD tid = GetWindowThreadProcessId(window, &pid);
 		if (!tid || pid != window_pid || tid != window_tid) {
-			close_window_capture();
+			close_window_capture(wgc::CloseOrigin::WindowLost);
 			return;
 		}
 		struct scoped_frame {
@@ -521,18 +526,17 @@ void winrt_capture::poll_frame() noexcept
 		}
 	} catch (...) {
 		blog(LOG_WARNING, "WGC window frame failed (0x%08X)", winrt::to_hresult().value);
-		close_window_capture();
+		close_window_capture(wgc::CloseOrigin::PollError);
 	}
 }
 
 static struct winrt_capture *capture_list;
 
-static void winrt_capture_device_loss_release(void *data)
+static void winrt_release_capture(winrt_capture *capture, wgc::CloseOrigin origin)
 {
-	winrt_capture *capture = static_cast<winrt_capture *>(data);
 	if (capture->free_threaded) {
 		capture_graphics_scope graphics(true);
-		capture->close_window_capture();
+		capture->close_window_capture(origin);
 		return;
 	}
 	capture->active = FALSE;
@@ -563,6 +567,11 @@ static void winrt_capture_device_loss_release(void *data)
 	capture->context = nullptr;
 	capture->device = nullptr;
 	capture->item = nullptr;
+}
+
+static void winrt_capture_device_loss_release(void *data)
+{
+	winrt_release_capture(static_cast<winrt_capture *>(data), wgc::CloseOrigin::DeviceLoss);
 }
 
 static bool winrt_capture_border_toggle_supported()
@@ -626,7 +635,7 @@ winrt_capture_create_item(IGraphicsCaptureItemInterop *const interop_factory, HW
 
 bool winrt_capture::start_window_capture(ID3D11Device *d3d_device) noexcept
 {
-	close_window_capture();
+	close_window_capture(wgc::CloseOrigin::Rebuild);
 	// Device rebuild callbacks can run on another thread holding graphics.
 	// The next graphics poll uses the current device and its own dispatcher.
 	if (!window_capture_owner) {
@@ -672,7 +681,7 @@ bool winrt_capture::start_window_capture(ID3D11Device *d3d_device) noexcept
 		return true;
 	} catch (...) {
 		blog(LOG_WARNING, "WGC window start/rebuild failed (0x%08X)", winrt::to_hresult().value);
-		close_window_capture();
+		close_window_capture(wgc::CloseOrigin::StartError);
 		return false;
 	}
 }
@@ -867,7 +876,7 @@ extern "C" EXPORT void winrt_capture_free(struct winrt_capture *capture)
 		obs_leave_graphics();
 
 		if (capture->free_threaded) {
-			capture->close_window_capture();
+			capture->close_window_capture(wgc::CloseOrigin::Free);
 			delete capture;
 			return;
 		}
@@ -1017,6 +1026,9 @@ extern "C" EXPORT void winrt_capture_thread_start()
 	if (observe)
 		for (auto &entry : close_observations)
 			entry.Reset();
+	char ticket[11]{};
+	const DWORD length = observe ? GetEnvironmentVariableA("VOIDGLASS_WGC_CLOSE_DELAY_TICKET", ticket, sizeof(ticket)) : 0;
+	close_delay.Arm(observe, std::string_view(ticket, length < sizeof(ticket) ? length : 0));
 	observe_closes.store(observe);
 	if (!window_closes.Start())
 		blog(LOG_ERROR, "WGC Close worker unavailable; new FreeThreaded Window captures will be refused");
@@ -1034,21 +1046,25 @@ extern "C" EXPORT void winrt_capture_thread_stop()
 	obs_remove_tick_callback(collect_window_items, nullptr);
 	struct winrt_capture *capture = capture_list;
 	while (capture) {
-		winrt_capture_device_loss_release(capture);
+		winrt_release_capture(capture, wgc::CloseOrigin::ThreadStop);
 		capture = capture->next;
 	}
 	// obs-video invokes this OUTSIDE graphics, before dispatcher/COM teardown
 	// and before closing its module handle. Join the worker before releasing
 	// the final capture items on the dispatcher that created them.
-	const bool within_warning_threshold = window_closes.StopAndJoin(std::chrono::seconds(5), [] {
-		report_window_closes("waiting");
+	const auto drain_qpc = observe_closes.load() ? close_tick() : 0;
+	const bool within_warning_threshold = window_closes.StopAndJoin(std::chrono::seconds(5), [drain_qpc] {
+		report_window_closes("waiting", drain_qpc);
 		const auto pending = window_closes.Snapshot();
 		blog(LOG_WARNING, "WGC Close drain INCOMPLETE: still waiting for owned drain after5000ms (live=%zu pending=%zu closing=%zu); retaining join and module lifetime",
 		     pending.live, pending.pending, pending.closing);
 	});
 	if (!within_warning_threshold)
 		blog(LOG_INFO, "WGC Close drain completed; worker joined after warning threshold");
-	report_window_closes("joined");
+	report_window_closes("joined", drain_qpc);
 	collect_window_items(nullptr, 0.0f);
+	if (observe_closes.load())
+		blog(LOG_INFO, "[VGWGC.drain] phase=collected sampleQpc=%" PRIu64 " delayTicket=%" PRIu64 " applied=%d",
+		     close_tick(), close_delay.Selected(), int(close_delay.Applied()));
 	window_capture_owner = false;
 }
