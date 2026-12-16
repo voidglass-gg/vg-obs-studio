@@ -18,7 +18,16 @@ struct vg_pcm_race {
 	bool pending, buffering, changed, exit_seen;
 };
 
+/* One record for the first eligible window of an observed source. The
+ * producer and the mixer both use the existing audio_buf_mutex. */
+struct vg_reserve_observation {
+	uint64_t start_ns, inspect_ns, read_ns, arrival_ns, supplied_ns, placed_ns, retired_ns;
+	size_t available, added, packets, read, real, scratch_zeros, skipped, before, after;
+	bool held, changed, sealed, pending, buffering;
+};
+
 struct vg_pcm_races {
+	struct vg_reserve_observation reserve;
 	struct vg_pcm_race items[VG_PCM_RACE_LIMIT];
 	struct vg_pcm_race *active;
 	struct vg_pcm_race *awaiting;
@@ -56,6 +65,23 @@ static inline void vg_pcm_race_arrival(struct vg_pcm_races *p, const struct dequ
 				       uint64_t supplied_ns, uint64_t placed_ns, uint32_t frames, bool append)
 {
 	const uint64_t arrival = os_gettime_ns();
+	/* Measure the operation that actually changed the queue. A timestamp
+	 * alone does not distinguish an append from a rebase or a rejected write. */
+	struct vg_reserve_observation *o = &p->reserve;
+	if (o->start_ns && !o->read_ns) {
+		if (!o->packets) {
+			o->arrival_ns = arrival;
+			o->supplied_ns = supplied_ns;
+			o->placed_ns = placed_ns;
+		}
+		o->packets++;
+		if (!append || source_ns != o->start_ns || pcm[0].size != pcm[1].size ||
+		    pcm[0].size != (o->available + o->added + frames) * sizeof(float))
+			o->changed = true;
+		else
+			o->added += frames;
+	}
+
 	if (p->awaiting) {
 		p->awaiting->next_arrival_ns = arrival;
 		p->awaiting->next_supplied_ns = supplied_ns;
@@ -79,6 +105,8 @@ static inline void vg_pcm_race_arrival(struct vg_pcm_races *p, const struct dequ
 
 static inline void vg_pcm_race_exit(struct vg_pcm_races *p)
 {
+	if (p->reserve.start_ns && !p->reserve.retired_ns)
+		p->reserve.sealed = true;
 	if (p->active)
 		p->active->exit_seen = true;
 	if (p->awaiting) {

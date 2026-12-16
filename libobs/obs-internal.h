@@ -312,6 +312,7 @@ extern void obs_display_free(struct obs_display *display);
 #include "obs-audio-sample-clock.h"
 #include "obs-process-tail.h"
 #include "obs-pcm-race.h"
+#include "obs-vg-reserve.h"
 
 struct obs_vframe_info {
 	uint64_t timestamp;
@@ -456,6 +457,7 @@ struct obs_core_audio {
 	struct deque buffered_timestamps;
 	uint64_t buffering_wait_ticks;
 	int total_buffering_ticks;
+	struct vg_reserve_core vg_reserve;
 	int max_buffering_ticks;
 	bool fixed_buffer;
 

@@ -16,6 +16,7 @@
 ******************************************************************************/
 
 #include <inttypes.h>
+#include <stdlib.h>
 
 #include "graphics/matrix4.h"
 #include "callback/calldata.h"
@@ -946,6 +947,16 @@ static void obs_free_audio(void)
 	if (audio->audio)
 		audio_output_close(audio->audio);
 
+	const struct vg_reserve_core *r = &audio->vg_reserve;
+	if (r->observe)
+		blog(LOG_INFO,
+		     "[VGReserve.core] enabled=%d checks=%" PRIu64 " heldNs=%" PRIu64 " heldAtNs=%" PRIu64
+		     " nextStartNs=%" PRIu64 " nextAtNs=%" PRIu64 " publishedNs=%" PRIu64 " published=%" PRIu64
+		     " discontinuities=%" PRIu64 " lastEndNs=%" PRIu64 " totalTicks=%d maxTicks=%d",
+		     (int)r->enabled, r->checks, r->held_ns, r->held_at_ns, r->next_start_ns, r->next_at_ns,
+		     r->published_ns, r->published, r->discontinuities, r->last_end_ns, audio->total_buffering_ticks,
+		     audio->max_buffering_ticks);
+
 	deque_free(&audio->buffered_timestamps);
 	da_free(audio->render_order);
 	da_free(audio->root_nodes);
@@ -1624,6 +1635,16 @@ bool obs_reset_audio2(const struct obs_audio_info2 *oai)
 		audio->max_buffering_ticks = 45;
 	}
 	audio->fixed_buffer = oai->fixed_buffering;
+	/* Opt in once, before the audio thread starts. No setting or message
+	 * is exposed to clients. Only an exact "1" enables the experiment. */
+#ifdef _WIN32
+	char setting[2] = {0};
+	size_t len = 0;
+	if (getenv_s(&len, setting, sizeof(setting), "VOIDGLASS_LAB_RESERVE") == 0 && len == 2) {
+		audio->vg_reserve.enabled = setting[0] == '1';
+		audio->vg_reserve.observe = setting[0] == '0' || audio->vg_reserve.enabled;
+	}
+#endif
 
 	int max_buffering_ms =
 		audio->max_buffering_ticks * AUDIO_OUTPUT_FRAMES * SEC_TO_MSEC / (int)oai->samples_per_sec;
