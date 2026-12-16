@@ -909,6 +909,8 @@ static bool obs_init_audio(struct audio_output_info *ai)
 		return false;
 	if (pthread_mutex_init(&audio->task_mutex, NULL) != 0)
 		return false;
+	if (pthread_mutex_init(&audio->vg_control, NULL) != 0)
+		return false;
 
 	struct obs_task_info audio_init = {.task = set_audio_thread};
 	deque_push_back(&audio->tasks, &audio_init, sizeof(audio_init));
@@ -966,6 +968,7 @@ static void obs_free_audio(void)
 	bfree(audio->monitoring_device_id);
 	deque_free(&audio->tasks);
 	pthread_mutex_destroy(&audio->task_mutex);
+	pthread_mutex_destroy(&audio->vg_control);
 	pthread_mutex_destroy(&audio->monitoring_mutex);
 
 	memset(audio, 0, sizeof(struct obs_core_audio));
@@ -1234,6 +1237,7 @@ static bool obs_init(const char *locale, const char *module_config_path, profile
 
 	pthread_mutex_init_value(&obs->audio.monitoring_mutex);
 	pthread_mutex_init_value(&obs->audio.task_mutex);
+	pthread_mutex_init_value(&obs->audio.vg_control);
 	pthread_mutex_init_value(&obs->video.task_mutex);
 	pthread_mutex_init_value(&obs->video.encoder_group_mutex);
 	/* The audio thread reads video mix roots even between video resets. */
@@ -1614,6 +1618,61 @@ int obs_reset_video(struct obs_video_info *ovi)
 #define SEC_TO_MSEC 1000
 #endif
 
+/* Laboratory only. No exported function, settings, or Recorder wire change.
+ * The owner retains the session until both the audio and output fences pass. */
+static void vg_graph_command(void *unused, calldata_t *cd)
+{
+	UNUSED_PARAMETER(unused);
+	struct obs_core_audio *a = &obs->audio;
+	if (!a->audio || !a->vg_reserve.enabled)
+		return;
+	struct vg_drain *d = &a->drain;
+	const char *op = calldata_string(cd, "op");
+	const int64_t epoch = calldata_int(cd, "epoch");
+	if (!op)
+		return;
+	pthread_mutex_lock(&a->vg_control);
+	long phase = os_atomic_load_long(&d->phase);
+	bool ok = false;
+	if (strcmp(op, "open") == 0) {
+		if (!epoch && phase == VG_IDLE && obs->vg_last_epoch < LONG_MAX) {
+			d->cut = 0;
+			d->failed = false;
+			os_atomic_set_long(&d->epoch, ++obs->vg_last_epoch);
+			os_atomic_set_long(&d->phase, VG_OPEN);
+			ok = true;
+		}
+	} else if (epoch > 0 && epoch == os_atomic_load_long(&d->epoch) && phase != VG_IDLE) {
+		if (strcmp(op, "cut") == 0) {
+			if (phase == VG_OPEN) {
+				d->cut = os_gettime_ns();
+				os_atomic_set_long(&d->phase, VG_CLOSING);
+			}
+			ok = true;
+		} else if (strcmp(op, "arm") == 0 && phase >= VG_CLOSING) {
+			if (phase == VG_CLOSING)
+				os_atomic_set_long(&d->phase, VG_ARMED);
+			ok = true;
+		} else if (strcmp(op, "poll") == 0) {
+			ok = true;
+		} else if (strcmp(op, "release") == 0 && (phase == VG_OPEN || phase == VG_DONE)) {
+			/* OPEN is the uncommitted option cleanup path. */
+			os_atomic_set_long(&d->phase, VG_IDLE);
+			os_atomic_set_long(&d->epoch, 0);
+			ok = true;
+		}
+	}
+	phase = os_atomic_load_long(&d->phase);
+	calldata_set_bool(cd, "ok", ok);
+	if (ok) {
+		calldata_set_int(cd, "epoch", os_atomic_load_long(&d->epoch));
+		calldata_set_int(cd, "cut", d->cut);
+		calldata_set_bool(cd, "done", phase == VG_DONE);
+		calldata_set_bool(cd, "failed", phase == VG_DONE && d->failed);
+	}
+	pthread_mutex_unlock(&a->vg_control);
+}
+
 bool obs_reset_audio2(const struct obs_audio_info2 *oai)
 {
 	struct obs_core_audio *audio = &obs->audio;
@@ -1644,6 +1703,14 @@ bool obs_reset_audio2(const struct obs_audio_info2 *oai)
 		audio->vg_reserve.enabled = setting[0] == '1';
 		audio->vg_reserve.observe = setting[0] == '0' || audio->vg_reserve.enabled;
 	}
+	if (audio->vg_reserve.observe &&
+	    getenv_s(&len, setting, sizeof(setting), "VOIDGLASS_LAB_TRANSIT") == 0 && len == 2)
+		audio->vg_probe = setting[0] == '1';
+	if (audio->vg_reserve.enabled && !obs->vg_lab_registered) {
+		proc_handler_add(obs->procs, "void vg_lab_audio_graph(string op, in out int epoch, out bool ok, out int cut, out bool done, out bool failed)",
+				 vg_graph_command, NULL);
+		obs->vg_lab_registered = true;
+	}
 #endif
 
 	int max_buffering_ms =
@@ -1654,6 +1721,7 @@ bool obs_reset_audio2(const struct obs_audio_info2 *oai)
 	ai.format = AUDIO_FORMAT_FLOAT_PLANAR;
 	ai.speakers = oai->speakers;
 	ai.input_callback = audio_callback;
+	ai.input_param = audio->vg_reserve.enabled ? audio : NULL;
 
 	blog(LOG_INFO, "---------------------------------");
 	blog(LOG_INFO,

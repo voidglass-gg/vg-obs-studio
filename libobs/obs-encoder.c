@@ -20,6 +20,7 @@
 #include "obs-temporal-history.h"
 #include "obs-audio-cut.h"
 #include "obs-pcm-edge.h"
+#include "obs-vg-pump.h"
 #include "obs-video-resume.h"
 #include "util/util_uint64.h"
 #include <limits.h>
@@ -1967,21 +1968,21 @@ fail:
 	return success;
 }
 
-static bool send_audio_data(struct obs_encoder *encoder)
+static bool send_audio_frames(struct obs_encoder *encoder, size_t frames)
 {
 	struct encoder_frame enc_frame;
+	const size_t bytes = frames * encoder->blocksize;
 
 	memset(&enc_frame, 0, sizeof(struct encoder_frame));
 
 	for (size_t i = 0; i < encoder->planes; i++) {
-		deque_pop_front(&encoder->audio_input_buffer[i], encoder->audio_output_buffer[i],
-				encoder->framesize_bytes);
+		deque_pop_front(&encoder->audio_input_buffer[i], encoder->audio_output_buffer[i], bytes);
 
 		enc_frame.data[i] = encoder->audio_output_buffer[i];
-		enc_frame.linesize[i] = (uint32_t)encoder->framesize_bytes;
+		enc_frame.linesize[i] = (uint32_t)bytes;
 	}
 
-	enc_frame.frames = (uint32_t)encoder->framesize;
+	enc_frame.frames = (uint32_t)frames;
 	enc_frame.pts = encoder->cur_pts;
 
 	if (encoder->pcm_probe)
@@ -1989,8 +1990,43 @@ static bool send_audio_data(struct obs_encoder *encoder)
 	if (!do_encode(encoder, &enc_frame, NULL))
 		return false;
 
-	encoder->cur_pts += encoder->framesize;
+	encoder->cur_pts += frames;
 	return true;
+}
+
+bool vg_encoder_eof(audio_output_callback_t callback, void *param)
+{
+	if (callback != receive_audio)
+		return true;
+	struct obs_encoder *enc = param;
+	if (strcmp(enc->info.id, "ffmpeg_aac") || enc->planes != 2 || enc->framesize != 1024 ||
+	    enc->blocksize != sizeof(float) || !enc->context.data || !enc->start_ts)
+		return false;
+	const size_t bytes = enc->audio_input_buffer[0].size;
+	if (bytes >= enc->framesize_bytes || bytes % sizeof(float) || enc->audio_input_buffer[1].size != bytes)
+		return false;
+	const size_t tail = bytes / sizeof(float);
+	if (tail && !send_audio_frames(enc, tail))
+		return false;
+
+	/* Only the paired laboratory ffmpeg_aac implements this private EOF.
+	 * No request to encode made-up PCM. One NULL submission, then receive
+	 * until AVERROR_EOF. Fail closed if the codec never acknowledges it. */
+	for (unsigned i = 0; i < 8; ++i) {
+		struct encoder_packet pkt = {.encoder = enc};
+		bool received = false;
+		bool ok = enc->info.encode(enc->context.data, NULL, &pkt, &received);
+		send_off_encoder_packet(enc, ok, received, &pkt);
+		if (!ok)
+			return false;
+		if (!received) {
+			blog(LOG_INFO, "[VGDrain.aac] epoch=%ld track=%zu encoder=%p useful=%" PRId64
+			     " partial=%zu flushed=%u eof=1", os_atomic_load_long(&obs->audio.drain.epoch),
+			     enc->mixer_idx, (void *)enc, enc->cur_pts, tail, i);
+			return true;
+		}
+	}
+	return false;
 }
 
 static void pause_audio(struct pause_data *pause, struct audio_data *data, size_t sample_rate)
@@ -2126,7 +2162,7 @@ static void receive_audio(void *param, size_t mix_idx, struct audio_data *in)
 		goto end;
 
 	while (encoder->audio_input_buffer[0].size >= encoder->framesize_bytes) {
-		if (!send_audio_data(encoder)) {
+		if (!send_audio_frames(encoder, encoder->framesize)) {
 			break;
 		}
 	}

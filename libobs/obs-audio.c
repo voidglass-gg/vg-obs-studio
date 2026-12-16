@@ -17,6 +17,7 @@
 
 #include <inttypes.h>
 #include "obs-internal.h"
+#include "obs-vg-pump.h"
 #include "util/util_uint64.h"
 
 struct ts_info {
@@ -638,6 +639,8 @@ static bool vg_hold_window(struct obs_core_audio *audio, struct ts_info ts, uint
 		if (short_read) {
 			p->checks++;
 			eligible = true;
+			if (p->enabled && s->vg_epoch)
+				s->vg_due = ts.end + VG_DRAIN_NS;
 			if (s->pcm_races && !s->pcm_races->reserve.start_ns) {
 				struct vg_reserve_observation *r = &s->pcm_races->reserve;
 				r->start_ns = ts.start;
@@ -672,7 +675,8 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 	da_resize(audio->render_order, 0);
 	da_resize(audio->root_nodes, 0);
 
-	deque_push_back(&audio->buffered_timestamps, &ts, sizeof(ts));
+	if (!audio->drain.rendering)
+		deque_push_back(&audio->buffered_timestamps, &ts, sizeof(ts));
 	deque_peek_front(&audio->buffered_timestamps, &ts, sizeof(ts));
 	min_ts = ts.start;
 
@@ -717,7 +721,7 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 	}
 	pthread_mutex_unlock(&obs->video.mixes_mutex);
 
-	if (vg_hold_window(audio, ts, mixers, channels, sample_rate)) {
+	if (!audio->drain.rendering && vg_hold_window(audio, ts, mixers, channels, sample_rate)) {
 		release_audio_sources(audio);
 		*out_ts = ts.start;
 		return false;
@@ -779,7 +783,9 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 
 	/* ------------------------------------------------ */
 	/* if a source has gone backward in time, buffer    */
-	if (audio->fixed_buffer) {
+	if (audio->drain.rendering) {
+		/* The terminal pass consumes real pending dates only. */
+	} else if (audio->fixed_buffer) {
 		if (!audio_buffering_maxed(audio)) {
 			set_fixed_audio_buffering(audio, sample_rate, &ts);
 		}
@@ -864,5 +870,88 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 	execute_audio_tasks();
 
 	UNUSED_PARAMETER(param);
+	return true;
+}
+
+/* Called on the clock thread before scheduling the next ordinary callback.
+ * The graph may own T, while the clock already owns the interval following T.
+ * Never advance either cursor during the bounded transit interval. */
+bool vg_audio_tick(audio_t *clock, uint64_t origin, uint64_t start, uint64_t end)
+{
+	struct obs_core_audio *a = &obs->audio;
+	struct vg_drain *d = &a->drain;
+	const long phase = os_atomic_load_long(&d->phase);
+	if (phase == VG_IDLE)
+		return false;
+	const long epoch = os_atomic_load_long(&d->epoch);
+	if (d->observed != epoch) {
+		d->observed = epoch;
+		d->next = start;
+		d->next_end = end;
+		deque_free(&a->buffered_timestamps);
+		a->total_buffering_ticks = 0;
+		a->buffering_wait_ticks = 0;
+		a->buffered_ts = 0;
+		struct vg_reserve_core *r = &a->vg_reserve;
+		memset(&r->checks, 0, sizeof(*r) - offsetof(struct vg_reserve_core, checks));
+		d->frames = 0;
+	}
+	if (phase == VG_OPEN) {
+		d->next = end;
+		d->next_end = 0;
+		return false;
+	}
+	if (phase == VG_DONE) {
+		execute_audio_tasks();
+		return true;
+	}
+	if (!d->next_end)
+		d->next_end = end;
+	if (phase != VG_ARMED || os_gettime_ns() < d->cut + VG_DRAIN_NS)
+		return true;
+	if (!os_atomic_compare_swap_long(&d->phase, VG_ARMED, VG_RENDER))
+		return true;
+
+	/* A request made after the last callback may split the clock's
+	 * current interval. Its timestamp is from the same clock, without
+	 * fabricating a successor tick to release the held window. */
+	if (d->next < d->cut) {
+		struct ts_info last = {d->next, d->next_end};
+		deque_push_back(&a->buffered_timestamps, &last, sizeof(last));
+		if (d->cut > last.end)
+			d->failed = true;
+	}
+	const size_t n = a->buffered_timestamps.size / sizeof(struct ts_info);
+	uint64_t last_end = a->vg_reserve.last_end_ns;
+	uint32_t sent = 0;
+	d->rendering = true;
+	for (size_t i = 0; i < n; ++i) {
+		struct ts_info ts;
+		deque_peek_front(&a->buffered_timestamps, &ts, sizeof(ts));
+		d->frames = vg_grid_prefix(origin, ts.start, d->cut);
+		if (!d->frames || a->buffering_wait_ticks) {
+			if (a->buffering_wait_ticks)
+				--a->buffering_wait_ticks;
+			deque_pop_front(&a->buffered_timestamps, NULL, sizeof(ts));
+			continue;
+		}
+		if ((last_end && last_end != ts.start) || !vg_audio_emit(clock, ts.end, ts.start, d->frames)) {
+			d->failed = true;
+			break;
+		}
+		last_end = ts.end;
+		sent += d->frames;
+	}
+	d->rendering = false;
+	if (a->buffered_timestamps.size)
+		d->failed = true;
+	struct vg_reserve_core *r = &a->vg_reserve;
+	blog(LOG_INFO, "[VGDrain.pcm] epoch=%ld cutNs=%" PRIu64 " atNs=%" PRIu64 " pending=%zu sent=%u last=%u"
+	     " heldNs=%" PRIu64 " publishedNs=%" PRIu64 " discontinuities=%" PRIu64 " failed=%d",
+	     epoch, d->cut, os_gettime_ns(), n, sent, d->frames, r->held_ns, r->published_ns,
+	     r->discontinuities, (int)d->failed);
+	if (!vg_audio_eof(clock))
+		d->failed = true;
+	os_atomic_set_long(&d->phase, VG_DONE);
 	return true;
 }

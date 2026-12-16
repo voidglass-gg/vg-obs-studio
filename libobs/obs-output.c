@@ -205,6 +205,8 @@ obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *se
 	int ret;
 
 	output = bzalloc(sizeof(struct obs_output));
+	if (strcmp(id, "ffmpeg_muxer") == 0)
+		output->vg_epoch = os_atomic_load_long(&obs->audio.drain.epoch);
 	pthread_mutex_init_value(&output->interleaved_mutex);
 	pthread_mutex_init_value(&output->delay_mutex);
 	pthread_mutex_init_value(&output->pause.mutex);
@@ -548,7 +550,10 @@ void obs_output_stop(obs_output_t *output)
 		obs_output_delay_stop(output);
 	} else if (!stopping(output)) {
 		do_output_signal(output, "stopping");
-		obs_output_actual_stop(output, false, os_gettime_ns());
+		struct vg_drain *d = &obs->audio.drain;
+		const bool common = output->vg_epoch && output->vg_epoch == os_atomic_load_long(&d->epoch) &&
+				    os_atomic_load_long(&d->phase) >= VG_CLOSING;
+		obs_output_actual_stop(output, false, common ? d->cut : os_gettime_ns());
 	}
 }
 
@@ -1494,6 +1499,11 @@ static inline bool has_higher_opposing_ts(struct obs_output *output, struct enco
 		has_higher = has_higher && output->highest_video_ts[i] > packet->dts_usec;
 	}
 
+	/* All AAC producers reached EOF. Video can now advance to the real
+	 * mux stop threshold without a synthetic audio packet after STOP. */
+	if (output->vg_epoch && output->vg_epoch == os_atomic_load_long(&obs->audio.drain.epoch) &&
+	    os_atomic_load_long(&obs->audio.drain.phase) == VG_DONE)
+		return has_higher;
 	return packet->type == OBS_ENCODER_AUDIO ? has_higher
 						 : (has_higher && output->highest_audio_ts > packet->dts_usec);
 }

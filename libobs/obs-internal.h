@@ -313,6 +313,7 @@ extern void obs_display_free(struct obs_display *display);
 #include "obs-process-tail.h"
 #include "obs-pcm-race.h"
 #include "obs-vg-reserve.h"
+#include "obs-vg-drain.h"
 
 struct obs_vframe_info {
 	uint64_t timestamp;
@@ -458,6 +459,9 @@ struct obs_core_audio {
 	uint64_t buffering_wait_ticks;
 	int total_buffering_ticks;
 	struct vg_reserve_core vg_reserve;
+	pthread_mutex_t vg_control;
+	struct vg_drain drain;
+	bool vg_probe;
 	int max_buffering_ticks;
 	bool fixed_buffer;
 
@@ -579,6 +583,8 @@ struct obs_core {
 	 * clean and organized */
 	struct obs_core_video video;
 	struct obs_core_audio audio;
+	long vg_last_epoch;
+	bool vg_lab_registered;
 	struct obs_core_data data;
 	struct obs_core_hotkeys hotkeys;
 
@@ -897,6 +903,11 @@ struct obs_source {
 	size_t last_audio_input_buf_size;
 	struct vg_pcm_discards *pcm_discards;
 	struct vg_process_tail process_tail;
+	long vg_epoch;
+	bool vg_restart, vg_injected;
+	uint64_t vg_rejected, vg_missing, vg_late, vg_terminal, vg_expired, vg_probe_after;
+	uint32_t vg_skip, vg_frozen;
+	uint64_t vg_due;
 	DARRAY(struct audio_action) audio_actions;
 	float *audio_output_buf[MAX_AUDIO_MIXES][MAX_AUDIO_CHANNELS];
 	float *audio_mix_buf[MAX_AUDIO_CHANNELS];
@@ -1259,6 +1270,7 @@ struct obs_output {
 	int64_t video_offsets[MAX_OUTPUT_VIDEO_ENCODERS];
 	int64_t audio_offsets[MAX_OUTPUT_AUDIO_ENCODERS];
 	int64_t highest_audio_ts;
+	long vg_epoch;
 	int64_t highest_video_ts[MAX_OUTPUT_VIDEO_ENCODERS];
 	pthread_t end_data_capture_thread;
 	os_event_t *stopping_event;
