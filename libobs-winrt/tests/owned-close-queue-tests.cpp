@@ -349,19 +349,36 @@ struct State {
 	Witness witness;
 	Step blocked = Step::Retire;
 	std::promise<void> reached, resume;
+	const std::thread::id owner = std::this_thread::get_id();
+	std::thread::id worker;
+	bool dispatch_required = false, throw_on_close = true;
+	std::atomic<bool> callback_pending{false};
 	bool matched = true;
 	unsigned calls = 0, failures = 0;
 
-	void Visit(Step step) noexcept
+	bool DispatchOne()
 	{
+		if (std::this_thread::get_id() != owner || !callback_pending.exchange(false))
+			return false;
+		resume.set_value();
+		return true;
+	}
+
+	void Visit(Step step, uint32_t delay_ms = 0) noexcept
+	{
+		if (!calls) worker = std::this_thread::get_id();
+		if (worker != std::this_thread::get_id()) matched = false;
 		++calls;
 		Witness::Snapshot s;
 		if (blocked != Step::Retire && (!witness.TryRead(s) || s.step != step))
 			matched = false;
 		if (blocked == step) {
+			callback_pending = dispatch_required;
 			reached.set_value();
-			if (resume.get_future().wait_for(2s) != std::future_status::ready)
-				matched = false;
+			if (delay_ms)
+				std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+			else if (resume.get_future().wait_for(2s) != std::future_status::ready)
+				matched = false; // Test-only rescue, never a successful release.
 		}
 	}
 };
@@ -382,7 +399,8 @@ struct Ref {
 			value->state.Visit(Step::PoolClose);
 		} else {
 			value->state.Visit(Step::SessionClose);
-			throw std::runtime_error("controlled session exception");
+			if (value->state.throw_on_close)
+				throw std::runtime_error("controlled session exception");
 		}
 	}
 };
@@ -394,11 +412,19 @@ struct Bundle {
 };
 struct Policy {
 	State &state;
+	wgc::CloseDelay *delay = nullptr;
+	bool wall_clock = false;
 	bool Initialize() noexcept { return true; }
 	void Uninitialize() noexcept {}
 	void Close(Bundle &b) noexcept
 	{
-		if (b.probe) b.probe->Enter(Step::Worker);
+		if (b.probe) {
+			b.probe->Enter(Step::Worker);
+			if (delay)
+				delay->BeforeClose(*b.probe, [&](uint32_t ms) noexcept {
+					state.Visit(Step::DelayBegin, wall_clock ? ms : 0);
+				});
+		}
 		auto error = [&]() noexcept { ++state.failures; };
 		wgc::CloseResource(b.pool, b.probe, Step::PoolClose, Step::PoolRelease, error);
 		wgc::CloseResource(b.session, b.probe, Step::SessionClose, Step::SessionRelease, error);
@@ -448,6 +474,149 @@ static void BlockedAt(Step target)
 	      "Only completed releases mark the bundle released");
 }
 
+static void DelaySelection()
+{
+	wgc::CloseDelay delay;
+	for (auto bad : {"", "0", "00", "01", "-1", "+1", "1 ", " 1", "1x", "4294967296", "10000000000"}) {
+		delay.Arm(true, bad);
+		Check(!delay.Selected(), "Malformed diagnostic ticket cannot arm a delay");
+	}
+	Witness witness;
+	witness.Begin(42, 3, Tick, wgc::CloseOrigin::Free);
+	unsigned calls = 0;
+	uint32_t duration = 0;
+	auto fake_wait = [&](uint32_t ms) noexcept {
+		++calls;
+		duration = ms;
+	};
+	delay.Arm(false, "42");
+	delay.BeforeClose(witness, fake_wait);
+	Check(!calls && !delay.Selected() && !delay.Applied(), "A ticket alone cannot enable fault injection");
+	delay.Arm(true, "43");
+	delay.BeforeClose(witness, fake_wait);
+	Check(!calls && !delay.Applied(), "Foreign retirement does not consume the selected delay");
+	delay.Arm(true, "42");
+	delay.BeforeClose(witness, fake_wait);
+	delay.BeforeClose(witness, fake_wait);
+	Witness::Snapshot s;
+	Check(calls == 1 && duration == 6500 && delay.Applied() && witness.TryRead(s) &&
+	      s.origin == wgc::CloseOrigin::Free && s.step == Step::DelayEnd &&
+	      s.ticks[size_t(Step::DelayBegin)] < s.ticks[size_t(Step::DelayEnd)],
+	      "A selected ticket receives one fixed delay before Close");
+}
+
+// Run the real queue, CloseResource and member-wise COM release policy with fake
+// owners. The default tests use barriers. A separate wall-clock calibration
+// exercises the actual delay and warning duration without a WinRT capture.
+static void TwoTicketDrain(Step blocked, bool service_before_join = false, bool wall_clock = false)
+{
+	using TwoSlots = wgc::OwnedCloseQueue<Bundle, Policy, 2, std::shared_ptr<int>>;
+	State first, next;
+	first.blocked = blocked;
+	first.dispatch_required = blocked == Step::SessionClose;
+	first.throw_on_close = next.throw_on_close = false;
+	wgc::CloseDelay delay;
+	delay.Arm(true, blocked == Step::DelayBegin ? "1" : "");
+	TwoSlots queue{Policy{first, &delay, wall_clock}};
+	Check(queue.Start(), "Two-ticket worker started");
+	const auto owner = std::this_thread::get_id();
+	unsigned collected = 0;
+	bool wrong_thread = false;
+	auto retire = [&](State &state, uint64_t gen, wgc::CloseOrigin origin) {
+		auto lease = queue.Reserve();
+		if (!lease)
+			return false;
+		queue.ResetOwnerReference(lease) = std::shared_ptr<int>(new int{}, [&](int *value) {
+			delete value;
+			wrong_thread |= std::this_thread::get_id() != owner;
+			++collected;
+		});
+		auto pool = std::make_unique<Resource>(state, Step::PoolRelease);
+		auto session = std::make_unique<Resource>(state, Step::SessionRelease);
+		auto device = std::make_unique<Resource>(state, Step::Device);
+		auto access = std::make_unique<Resource>(state, Step::Access);
+		state.witness.Begin(lease.ticket, gen, Tick, origin);
+		queue.Retire(lease, [&](Bundle &b) noexcept {
+			b.probe = &state.witness;
+			b.pool.value = std::move(pool);
+			b.session.value = std::move(session);
+			b.device.Take(std::move(device), b.probe);
+			b.access.Take(std::move(access), b.probe);
+		});
+		return true;
+	};
+	const auto start = std::chrono::steady_clock::now();
+	const bool ready = retire(first, 9, wgc::CloseOrigin::Free) &&
+			   first.reached.get_future().wait_for(1s) == std::future_status::ready &&
+			   retire(next, 10, wgc::CloseOrigin::ThreadStop);
+	queue.CollectOwnerReferences();
+	const bool kept_both = collected == 0;
+	const auto initial = queue.Snapshot();
+	bool warning = false, consistent = false;
+	std::atomic<bool> joined{false};
+	std::promise<void> alert;
+	std::future<bool> observer;
+	bool serviced = false;
+	if (service_before_join) {
+		// Counterexample: only the creating thread can service the posted callback.
+		serviced = first.DispatchOne();
+	} else {
+		observer = std::async(std::launch::async, [&] {
+			const auto seen = alert.get_future().wait_for(wall_clock ? 8s : 1s) == std::future_status::ready;
+			const auto during = queue.Snapshot();
+			const bool held = seen && !joined && !first.DispatchOne() &&
+					  first.callback_pending == first.dispatch_required &&
+					  !during.running && !during.live && during.pending == 1 && during.closing == 1;
+			// External completion of a slow release, or cancellation of the
+			// *mock* operation. Never release an actual resource here.
+			if (!wall_clock)
+				first.resume.set_value();
+			return held;
+		});
+	}
+	const auto timeout = wall_clock ? 5s : (service_before_join ? 2s : 0ms);
+	const auto drain = std::chrono::steady_clock::now();
+	std::chrono::milliseconds warning_elapsed{};
+	const bool timely = queue.StopAndJoin(timeout, [&] {
+		warning_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - drain);
+		const auto counts = queue.Snapshot();
+		Witness::Snapshot a, b;
+		warning = true;
+		consistent = !counts.live && counts.pending == 1 && counts.closing == 1 &&
+			     first.witness.TryRead(a) && next.witness.TryRead(b) &&
+			     a.ticket == 1 && a.generation == 9 && a.origin == wgc::CloseOrigin::Free &&
+			     b.ticket == 2 && b.generation == 10 && b.origin == wgc::CloseOrigin::ThreadStop &&
+			     a.step == blocked && b.step == Step::Retire && !a.ticks.back() && !b.ticks.back();
+		alert.set_value();
+	});
+	joined = true;
+	const bool observed = observer.valid() && observer.get();
+	const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+	const bool kept_through_join = !collected;
+	queue.CollectOwnerReferences();
+	Witness::Snapshot a, b;
+	Check(ready && !initial.live && initial.pending == 1 && initial.closing == 1,
+	      "One ticket executing, one pending and no live generation before StopAndJoin");
+	Check(service_before_join ? serviced && timely && !warning && !first.callback_pending
+				  : observed && !timely && warning && consistent,
+	      "Warning sees both tickets or prior dispatch allows normal drain");
+	Check(first.matched && next.matched && !first.failures && first.calls == 6u + unsigned(delay.Applied()) &&
+	      next.calls == 6 && first.worker == next.worker && first.worker != owner,
+	      "No rescue expiry and no release moved to control or dispatcher");
+	Check(first.witness.TryRead(a) && next.witness.TryRead(b) && a.step == Step::Released &&
+	      b.step == Step::Released && a.ticks.back() < b.ticks[size_t(Step::Worker)] &&
+	      !b.ticks[size_t(Step::DelayBegin)], "Second worker entry follows release of the first bundle");
+	Check(kept_both && kept_through_join && !wrong_thread && collected == 2,
+	      "Both item references retained until final owner collection");
+	if (wall_clock) {
+		Check(warning_elapsed >= 5s && elapsed >= 6500ms && delay.Applied(), "Real delay crossed the 5 s warning");
+		std::cout << "WGC CPU wall warningMs=" << warning_elapsed.count() << " elapsedMs=" << elapsed.count() << '\n';
+	}
+	std::cout << "WGC CPU step=" << wgc::close_step_names[size_t(blocked)] << " live=" << initial.live
+		  << " pending=" << initial.pending << " closing=" << initial.closing
+		  << " ownerDispatched=" << serviced << " warned=" << warning << " joined=1 collected=" << collected << '\n';
+}
+
 static void SnapshotReuse()
 {
 	Witness witness;
@@ -479,14 +648,24 @@ static void SnapshotReuse()
 }
 } // namespace close_test
 
-int main()
+int main(int argc, char **argv)
 {
 	try {
 		using Step = wgc::CloseStep;
+		if (argc == 2 && std::string_view(argv[1]) == "--calibrate-delay") {
+			close_test::TwoTicketDrain(Step::DelayBegin, false, true);
+			return 0;
+		}
+		if (argc != 1)
+			throw std::runtime_error("Expected no option or --calibrate-delay");
 		for (auto step : {Step::Retire, Step::PoolClose, Step::PoolRelease, Step::SessionClose,
 				  Step::SessionRelease, Step::Device, Step::Access})
 			close_test::BlockedAt(step);
 		close_test::SnapshotReuse();
+		close_test::DelaySelection();
+		for (auto stage : {Step::DelayBegin, Step::Device, Step::PoolClose, Step::SessionClose})
+			close_test::TwoTicketDrain(stage);
+		close_test::TwoTicketDrain(Step::SessionClose, true);
 		OptionalBorderConsent();
 		BlockedCloseKeepsProducerAndControlResponsive();
 		WarningThresholdCannotAuthorizeUnload();
