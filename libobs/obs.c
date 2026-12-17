@@ -28,6 +28,20 @@
 #define VGDX_CAPACITY 128
 #include "obs-vg-trace.h"
 
+#ifdef _WIN32
+#define VG_PIPE_INTERNAL
+#include "util/vg-pipe-watch.h"
+
+EXPORT bool vg_watch_video_pipe(os_process_pipe_t *pipe, const struct obs_output *output)
+{
+	if (!output->vg_epoch)
+		return true;
+	struct vg_drain *d = &obs->audio.drain;
+	return output->vg_epoch == os_atomic_load_long(&d->epoch) &&
+	       os_atomic_load_long(&d->phase) == VG_OPEN && vg_watch_attach(pipe, output->vg_epoch);
+}
+#endif
+
 struct obs_core *obs = NULL;
 
 static THREAD_LOCAL bool is_ui_thread = false;
@@ -1651,6 +1665,9 @@ static void vg_graph_command(void *unused, calldata_t *cd)
 		if (strcmp(op, "cut") == 0) {
 			if (phase == VG_OPEN) {
 				d->cut = os_gettime_ns();
+#ifdef _WIN32
+				vg_watch_cut((long)epoch, d->cut);
+#endif
 				os_atomic_set_long(&d->phase, VG_CLOSING);
 				VGDX("cut", d, epoch, d->cut, 0, 0, 0, 0, 0, 0);
 			}

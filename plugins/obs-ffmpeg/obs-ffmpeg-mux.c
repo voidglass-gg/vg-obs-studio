@@ -23,6 +23,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include "util/windows/win-version.h"
+#include "../../libobs/util/vg-pipe-watch.h"
 #endif
 
 #include <libavformat/avformat.h>
@@ -786,6 +787,14 @@ void start_pipe(struct ffmpeg_muxer *stream, const char *path)
 		build_command_line(stream, &args, path);
 	dstr_copy(&stream->path, path);
 	stream->pipe = os_process_pipe_create2(args, "w");
+#ifdef _WIN32
+	if (stream->pipe && stream->file_opened_event && !stream->audio_only &&
+	    !vg_watch_video_pipe(stream->pipe, stream->output)) {
+		os_process_pipe_close_input(stream->pipe);
+		os_process_pipe_destroy(stream->pipe);
+		stream->pipe = NULL;
+	}
+#endif
 	os_process_args_destroy(args);
 }
 
