@@ -669,7 +669,9 @@ static void wc_tick(void *data, float seconds)
 
 		const bool cursor_hidden = foreground_pid && target_pid && foreground_pid != target_pid;
 		wc->capture.cursor_hidden = cursor_hidden;
-		if (wc->capture_winrt && !wc->exports.winrt_capture_show_cursor(wc->capture_winrt, !cursor_hidden)) {
+		// Foreground changes may hide an enabled cursor, never opt a source back in.
+		if (wc->capture_winrt &&
+		    !wc->exports.winrt_capture_show_cursor(wc->capture_winrt, wc->cursor && !cursor_hidden)) {
 			force_reset(wc);
 			if (wc->hooked) {
 				wc->hooked = false;
