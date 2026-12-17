@@ -203,6 +203,32 @@ static bool init_output_handlers(struct obs_output *output, const char *name, ob
 	return true;
 }
 
+static void vg_interleave_joined(void *param)
+{
+	UNUSED_PARAMETER(param);
+	VGDX("ixJoined", param, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+/* Recorder control thread only, after requesting stop and before dropping
+ * the owner's reference. The task owns an OBS reference, but not the
+ * Recorder's packet observer or signal context. The capture thread can
+ * signal stopping_event before the task has returned from signal_stop. */
+static void vg_join_interleave(void *param, calldata_t *cd)
+{
+	UNUSED_PARAMETER(cd);
+	obs_output_t *out = param;
+	if (obs_in_task_thread(OBS_TASK_DESTROY))
+		return;
+
+	/* Same capture fence as obs_output_destroy, while the owner is alive.
+	 * No further encoder deliveries can start after this fence. */
+	os_event_wait(out->stopping_event);
+	/* The task can clear vg_dispatch just before dropping its reference.
+	 * DONE stays published until the controller releases the graph. */
+	if (os_atomic_load_long(&obs->audio.drain.phase) == VG_DONE)
+		obs_queue_task(OBS_TASK_DESTROY, vg_interleave_joined, out, true);
+}
+
 obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *settings, obs_data_t *hotkey_data)
 {
 	const struct obs_output_info *info = find_output(id);
@@ -261,6 +287,8 @@ obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *se
 
 	if (info)
 		output->context.data = info->create(output->context.settings, output);
+	if (output->vg_epoch && flag_video(output) && flag_audio(output))
+		proc_handler_add(output->context.procs, "void vg_lab_join_interleave()", vg_join_interleave, output);
 	if (!output->context.data)
 		blog(LOG_ERROR, "Failed to create output '%s'!", name);
 
