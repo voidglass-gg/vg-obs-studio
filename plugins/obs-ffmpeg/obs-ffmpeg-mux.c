@@ -336,6 +336,7 @@ static void vg_bind_cut(void *data, calldata_t *cd)
 {
 	struct ffmpeg_muxer *stream = data;
 	stream->vg_pcm_cut_us = calldata_int(cd, "cut") / 1000;
+	os_atomic_set_bool(&stream->vg_drain_aborted, false);
 }
 
 static bool vg_bounded_aac(const struct ffmpeg_muxer *stream, const struct encoder_packet *packet)
@@ -1193,7 +1194,9 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 			    !opened || !stream->helper_closed_file ||
 			    (stream->terminal_ack && stream->temporal_frequency && !stream->terminal_media_ok)) {
 				if (dstr_is_empty(&stream->helper_error)) {
-					if (stream->audio_only && !stream->sent_headers && !opened && !code && ret == FFM_ERROR)
+					if (code && os_atomic_load_bool(&stream->vg_drain_aborted))
+						dstr_copy(&stream->helper_error, "forced stop interrupted the experimental A/V drain");
+					else if (stream->audio_only && !stream->sent_headers && !opened && !code && ret == FFM_ERROR)
 						dstr_copy(&stream->helper_error, "MKA stopped before its first media packet");
 					else if (stream->terminal_ack && stream->temporal_frequency && !stream->terminal_media_ok)
 						dstr_copy(&stream->helper_error, "missing or invalid scoped media finalization receipt");
@@ -1245,6 +1248,15 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 void ffmpeg_mux_stop(void *data, uint64_t ts)
 {
 	struct ffmpeg_muxer *stream = data;
+
+	/* A forced stop can race a deferred packet already in the pipe.
+	 * Keep the graph cutoff immutable. Let the packet owner close the
+	 * helper on its next delivery, without confirming a truncated file. */
+	if (!ts && !stream->audio_only && stream->vg_pcm_cut_us && stopping(stream)) {
+		os_atomic_set_bool(&stream->vg_drain_aborted, true);
+		VGDX("muxAbort", stream->output, stream->vg_pcm_cut_us, 0, 0, 0, 0, 0, 0, 0);
+		return;
+	}
 
 	if (capturing(stream) || ts == 0) {
 		stream->stop_ts = (int64_t)ts / 1000LL;
@@ -1722,6 +1734,10 @@ static void ffmpeg_mux_data(void *data, struct encoder_packet *packet)
 	}
 
 	if (stopping(stream)) {
+		if (os_atomic_load_bool(&stream->vg_drain_aborted)) {
+			deactivate(stream, OBS_OUTPUT_ENCODE_ERROR);
+			return;
+		}
 		if (packet->sys_dts_usec >= stream->stop_ts && !vg_bounded_aac(stream, packet)) {
 			VGDX("threshold", stream->output, packet->encoder, packet->type, packet->pts,
 			     packet->sys_dts_usec, stream->stop_ts, packet->track_idx, 0, 0);
