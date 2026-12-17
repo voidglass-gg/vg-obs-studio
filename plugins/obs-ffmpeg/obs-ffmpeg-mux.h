@@ -25,6 +25,8 @@ struct ffmpeg_muxer {
 	os_process_pipe_t *pipe;
 	int64_t stop_ts;
 	int64_t vg_pcm_cut_us;
+	uint64_t vg_file_cut_ns;
+	bool vg_file_profile;
 	uint64_t total_bytes;
 	bool sent_headers;
 	volatile bool active;

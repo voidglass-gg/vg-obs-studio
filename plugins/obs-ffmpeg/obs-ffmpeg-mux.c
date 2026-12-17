@@ -333,6 +333,38 @@ static bool proof_uuid(const char *text, uint8_t bytes[16])
 }
 #endif
 
+#ifdef _WIN32
+static bool vg_file_profile(struct ffmpeg_muxer *stream, const char *path)
+{
+	const char *ext = strrchr(path, '.');
+	if (!stream->file_opened_event || stream->audio_only || stream->split_file || !ext || astrcmpi(ext, ".mkv") ||
+	    !obs_output_get_video_encoder(stream->output) || obs_output_get_video_encoder2(stream->output, 1))
+		return false;
+	bool audio = false;
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; ++i) {
+		obs_encoder_t *enc = obs_output_get_audio_encoder(stream->output, i);
+		if (!enc)
+			continue;
+		if (strcmp(obs_encoder_get_id(enc), "ffmpeg_aac") || obs_encoder_get_sample_rate(enc) != 48000 ||
+		    obs_encoder_get_frame_size(enc) != 1024)
+			return false;
+		audio = true;
+	}
+	return audio;
+}
+
+/* Publish an immutable ns threshold via stopping, separate from the
+ * graph-only PCM cut. A force request never turns into a clean EOF. */
+static void vg_file_cut(void *data, calldata_t *cd)
+{
+	struct ffmpeg_muxer *stream = data;
+	int64_t cut = 0;
+	if (stopping(stream) && stream->vg_file_cut_ns)
+		cut = os_atomic_load_bool(&stream->vg_drain_aborted) ? -1 : (int64_t)stream->vg_file_cut_ns;
+	calldata_set_int(cd, "cut", cut);
+}
+#endif
+
 static void vg_bind_cut(void *data, calldata_t *cd)
 {
 	struct ffmpeg_muxer *stream = data;
@@ -342,6 +374,8 @@ static void vg_bind_cut(void *data, calldata_t *cd)
 
 static bool vg_bounded_aac(const struct ffmpeg_muxer *stream, const struct encoder_packet *packet)
 {
+	if (packet->type == OBS_ENCODER_AUDIO && stream->vg_file_cut_ns && packet->audio_sample_timestamp)
+		return packet->audio_sample_timestamp < stream->vg_file_cut_ns;
 	/* System DTS includes priming. The graph already clipped the PCM
 	 * before sending these units. Only video or the companion EOF may
 	 * close this mux, including for a short final AAC frame. */
@@ -435,6 +469,8 @@ observation_configured:;
 		}
 
 		stream->file_opened_event = event;
+		if (!stream->audio_only)
+			proc_handler_add(ph, "void vg_file_cut(out int cut)", vg_file_cut, stream);
 		stream->file_opened_event_name = name;
 		if (stream->temporal_frequency && obs_data_get_bool(settings, "voidglass_temporal_seal")) {
 			char ack_name[75];
@@ -1087,6 +1123,12 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 	}
 #endif
 
+#ifdef _WIN32
+	stream->vg_file_profile = vg_file_profile(stream, path);
+	stream->vg_file_cut_ns = 0;
+	os_atomic_set_bool(&stream->vg_drain_aborted, false);
+#endif
+
 	/* write headers and start capture */
 	os_atomic_set_bool(&stream->active, true);
 	os_atomic_set_bool(&stream->capturing, true);
@@ -1261,13 +1303,15 @@ void ffmpeg_mux_stop(void *data, uint64_t ts)
 	/* A forced stop can race a deferred packet already in the pipe.
 	 * Keep the graph cutoff immutable. Let the packet owner close the
 	 * helper on its next delivery, without confirming a truncated file. */
-	if (!ts && !stream->audio_only && stream->vg_pcm_cut_us && stopping(stream)) {
+	if (!ts && !stream->audio_only && stopping(stream) && (stream->vg_pcm_cut_us || stream->vg_file_cut_ns)) {
 		os_atomic_set_bool(&stream->vg_drain_aborted, true);
 		VGDX("muxAbort", stream->output, stream->vg_pcm_cut_us, 0, 0, 0, 0, 0, 0, 0);
 		return;
 	}
 
 	if (capturing(stream) || ts == 0) {
+		if (ts && stream->vg_file_profile && !stream->vg_pcm_cut_us)
+			stream->vg_file_cut_ns = ts;
 		stream->stop_ts = (int64_t)ts / 1000LL;
 		VGDX("muxStop", stream->output, ts, stream->audio_only, 0, 0, 0, 0, 0, 0);
 		os_atomic_set_bool(&stream->stopping, true);

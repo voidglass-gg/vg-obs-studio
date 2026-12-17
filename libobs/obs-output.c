@@ -1921,6 +1921,107 @@ static inline void deliver_interleaved(struct obs_output *output, size_t index, 
 	obs_encoder_packet_release(&out);
 }
 
+#ifdef _WIN32
+/* Ordinary exclusive MKV. No drain graph, no retiming. Each AAC track is
+ * ordered by sample index. Its first wholly exterior unit witnesses that
+ * every overlapping unit has left the encoder. The actual video threshold
+ * is only a close signal, even if it sorts before the last audio payload. */
+static bool vg_after_file_cut(const struct encoder_packet *p, uint64_t cut)
+{
+	if (p->type == OBS_ENCODER_AUDIO) {
+		if (p->audio_encoder_pts < 0)
+			return false;
+		if (p->audio_sample_timestamp)
+			return p->audio_sample_timestamp >= cut;
+		/* Initial buffered audio can predate PCM clock observations. */
+	}
+	return p->sys_dts_usec >= (int64_t)(cut / 1000);
+}
+
+static bool vg_file_ready(const struct encoder_packet *packets, size_t count, uint64_t cut, unsigned tracks)
+{
+	bool video = false;
+	for (size_t i = 0; i < count; ++i) {
+		const struct encoder_packet *p = &packets[i];
+		if (!vg_after_file_cut(p, cut))
+			continue;
+		if (p->type == OBS_ENCODER_VIDEO)
+			video = true;
+		else if (p->track_idx < MAX_AUDIO_MIXES)
+			tracks &= ~(1u << p->track_idx);
+		if (video && !tracks)
+			return true;
+	}
+	return false;
+}
+
+/* Called under interleaved_mutex after insertion, including when there is
+ * no opposing-DTS credit. Once both frontiers exist no earlier payload
+ * can still arrive. Drain that finite prefix on this very callback. */
+static void vg_file_send(struct obs_output *out, uint64_t cut, unsigned tracks, size_t budget)
+{
+	const bool ready = vg_file_ready(out->interleaved_packets.array, out->interleaved_packets.num, cut, tracks);
+	size_t signal = SIZE_MAX;
+	for (size_t i = 0; i < out->interleaved_packets.num && data_active(out);) {
+		const struct encoder_packet *p = &out->interleaved_packets.array[i];
+		if (vg_after_file_cut(p, cut)) {
+			if (!ready)
+				return;
+			if (p->type == OBS_ENCODER_VIDEO && signal == SIZE_MAX)
+				signal = i;
+			++i;
+		} else {
+			if (!ready) {
+				if (!budget)
+					return;
+				--budget;
+			}
+			deliver_interleaved(out, i, NULL);
+		}
+	}
+	if (signal != SIZE_MAX && data_active(out))
+		deliver_interleaved(out, signal, NULL);
+}
+
+#endif
+
+static bool vg_file_stopping(struct obs_output *out, size_t streamable)
+{
+#ifdef _WIN32
+	if (out->vg_epoch || out->active_delay_ns || !out->vg_initialized || !stopping(out) ||
+	    strcmp(out->info.id, "ffmpeg_muxer") != 0)
+		return false;
+
+	uint8_t buf[64];
+	calldata_t cd;
+	calldata_init_fixed(&cd, buf, sizeof(buf));
+	if (!proc_handler_call(out->context.procs, "vg_file_cut", &cd))
+		return false;
+	if (!data_active(out))
+		return true;
+	const int64_t cut = calldata_int(&cd, "cut");
+	if (!cut)
+		return false;
+	if (cut < 0) {
+		/* Forced while waiting. The muxer refuses this packet and fails. */
+		if (data_active(out) && out->interleaved_packets.num)
+			deliver_interleaved(out, 0, NULL);
+		return true;
+	}
+	unsigned tracks = 0;
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; ++i)
+		if (out->audio_encoders[i])
+			tracks |= 1u << i;
+	const size_t budget = streamable > out->interleaver_max_batch_size + 1 ? 2 : !!streamable;
+	vg_file_send(out, (uint64_t)cut, tracks, budget);
+	return true;
+#else
+	UNUSED_PARAMETER(out);
+	UNUSED_PARAMETER(streamable);
+	return false;
+#endif
+}
+
 static inline void send_interleaved(struct obs_output *output)
 {
 	/* A reordered video stream can reach its system STOP threshold
@@ -2593,7 +2694,7 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 					output->vg_initialized = true;
 					if (vg_finalizing(output))
 						vg_request_dispatch(output);
-					else
+					else if (!vg_file_stopping(output, 1))
 						send_interleaved(output);
 				}
 			}
@@ -2608,7 +2709,7 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 			if (vg_finalizing(output)) {
 				if (streamable)
 					vg_request_dispatch(output);
-			} else if (streamable) {
+			} else if (!vg_file_stopping(output, streamable) && streamable) {
 				send_interleaved(output);
 
 				/* If we have more eligible packets queued than we normally should have,
