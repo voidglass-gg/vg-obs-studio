@@ -3,6 +3,9 @@
 #include "pipe.h"
 
 struct obs_output;
+#ifdef VG_PIPE_INTERNAL
+EXPORT
+#endif
 bool vg_watch_video_pipe(os_process_pipe_t *pipe, const struct obs_output *output);
 
 #ifdef VG_PIPE_INTERNAL
