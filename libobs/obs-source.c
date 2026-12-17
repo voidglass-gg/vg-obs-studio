@@ -1663,6 +1663,22 @@ static inline bool source_muted(obs_source_t *source, uint64_t os_time)
 	       (source->push_to_talk_enabled && !push_to_talk_active);
 }
 
+/* A continuous append is placed by the queue, not by the incoming
+ * packet's sub-sample phase. Keep the straddling rank when the queue
+ * needs it. vg_grid_prefix still limits emission on the absolute clock.
+ * Never bridge a gap or move an expired suffix into a new window. */
+static inline uint32_t vg_append_prefix(uint64_t head, size_t queued, uint64_t timestamp, uint64_t cut,
+					uint32_t keep, uint32_t frames)
+{
+	if (!head || keep >= frames)
+		return keep;
+	const uint64_t first = head + queued * 1000000000ULL / 48000;
+	if (first >= timestamp || timestamp - first > 1000000000ULL / 48000)
+		return keep;
+	const uint64_t next = head + (queued + keep) * 1000000000ULL / 48000;
+	return keep + (next < cut);
+}
+
 static void source_output_audio_data(obs_source_t *source, const struct audio_data *data)
 {
 	size_t sample_rate = audio_output_get_sample_rate(obs->audio.audio);
@@ -1801,8 +1817,14 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 		if (source->vg_epoch && os_atomic_load_long(&obs->audio.drain.phase) >= VG_CLOSING) {
 			const uint64_t cut = obs->audio.drain.cut;
 			if (in.timestamp >= cut || cut - in.timestamp < conv_frames_to_time(sample_rate, in.frames)) {
-				const uint32_t keep = in.timestamp >= cut ? 0 :
+				uint32_t keep = in.timestamp >= cut ? 0 :
 					(uint32_t)(((cut - in.timestamp) * sample_rate + 999999999) / 1000000000ULL);
+				if (push_back && source->process_tail.enabled && sample_rate == 48000 &&
+				    !source->vg_frozen && !source->vg_expired && !source->vg_missing) {
+					const size_t queued = source->audio_input_buf[0].size / sizeof(float);
+					keep = vg_append_prefix(source->audio_ts, queued, in.timestamp, cut, keep,
+								in.frames);
+				}
 				VGDX("trim", source, data->timestamp, in.timestamp, in.frames, keep,
 				     source->audio_ts, source->audio_input_buf[0].size / sizeof(float),
 				     vgdx_sample(in.data[0], in.data[1], keep),
