@@ -443,7 +443,8 @@ static void process_audio_end(void *data, calldata_t *params)
 	UNUSED_PARAMETER(params);
 	pthread_mutex_lock(&source->audio_buf_mutex);
 	vg_process_tail_seal(&source->process_tail, source->audio_ts, source->audio_input_buf[0].size);
-	if (source->vg_epoch)
+	if (source->vg_epoch || (source->process_tail.enabled && audio_output_get_sample_rate(obs->audio.audio) == 48000 &&
+				 audio_output_get_channels(obs->audio.audio) == 2))
 		source->vg_restart = true;
 	if (source->pcm_races)
 		vg_pcm_race_exit(source->pcm_races);
@@ -1688,8 +1689,10 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 	int64_t sync_offset;
 	bool using_direct_ts = false;
 	bool push_back = false;
+	const bool process = source->process_tail.enabled && sample_rate == 48000 &&
+			     audio_output_get_channels(obs->audio.audio) == 2;
 
-	if (source->vg_epoch) {
+	if (source->vg_epoch || process) {
 		pthread_mutex_lock(&source->audio_buf_mutex);
 		if (source->vg_restart) {
 			/* Never let a successor unseal or complete its predecessor.
@@ -1702,7 +1705,8 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 				return;
 			}
 			source->vg_restart = false;
-			source->vg_skip = 0;
+			source->vg_skip = source->vg_frozen = 0;
+			source->vg_due = 0;
 			source->timing_set = false;
 			source->next_audio_ts_min = source->next_audio_sys_ts_min = 0;
 			source->audio_ts = 0;
@@ -1801,7 +1805,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 			 * at their original offsets even for a straddling packet. */
 			source->vg_frozen = (uint32_t)(source->audio_input_buf[0].size / sizeof(float));
 		}
-		if (source->vg_epoch && source->vg_skip) {
+		if ((source->vg_epoch || process) && source->vg_skip) {
 			/* The prior short prefix has already been consumed at its
 			 * true time. Do not shift a late suffix into the next window. */
 			if (!push_back)
@@ -1833,7 +1837,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 				in.frames = keep;
 			}
 		}
-		if (source->vg_epoch && !in.frames) {
+		if ((source->vg_epoch || process) && !in.frames) {
 			pthread_mutex_unlock(&source->audio_buf_mutex);
 			return;
 		}
@@ -5630,8 +5634,10 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 		pthread_mutex_unlock(&source->audio_buf_mutex);
 		return;
 	}
+	const bool process = source->process_tail.enabled && channels == 2 && sample_rate == 48000;
 	const uint32_t frozen = source->vg_frozen;
-	source->vg_frozen = 0;
+	if (!process || d->rendering)
+		source->vg_frozen = 0;
 	source->vg_due = 0;
 	if (source->vg_epoch && (source->audio_mixers & mixers) && source->audio_ts >= mix_start &&
 	    source->audio_ts < mix_end && !source->process_tail.advanced) {
@@ -5645,12 +5651,12 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 			VGDX("read", source, mix_start, source->audio_ts, frames, offset, need, have, frozen, d->rendering);
 			if (d->rendering)
 				source->vg_terminal += have < need ? have : need;
-			if (have < need) {
+			if (have < need && (!process || (d->rendering && !source->vg_restart))) {
 				source->vg_missing += need - have;
 				if (!d->rendering)
 					source->vg_skip += need - (uint32_t)have;
 			}
-			if (have && have < AUDIO_OUTPUT_FRAMES)
+			if (have && have < AUDIO_OUTPUT_FRAMES && (d->rendering || !process))
 				source->process_tail.sealed = true;
 		}
 	}
@@ -5665,8 +5671,14 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 			      o->read != o->available + o->added;
 	}
 	if (source->audio_input_buf[0].size < size) {
-		if (!vg_process_tail_peek(&source->process_tail, source->audio_input_buf, source->audio_output_buf[0],
-					  size, channels, sample_rate, source->audio_ts, mix_start, mix_end)) {
+		/* The reserve, if granted, ran before rendering. For a live
+		 * short read use the same scratch-only zero fill as a sealed
+		 * tail, without declaring an end of generation. */
+		struct vg_process_tail preview = source->process_tail;
+		if (process && (source->audio_mixers & mixers) && !d->rendering)
+			preview.sealed = true;
+		if (!vg_process_tail_peek(&preview, source->audio_input_buf, source->audio_output_buf[0], size,
+					  channels, sample_rate, source->audio_ts, mix_start, mix_end)) {
 			if (o && o->start_ns == mix_start && o->read_ns)
 				o->skipped = size / sizeof(float);
 			if (source->pcm_races && (source->audio_mixers & mixers) && !source->process_tail.sealed &&
@@ -5677,6 +5689,8 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 			pthread_mutex_unlock(&source->audio_buf_mutex);
 			return;
 		}
+		source->process_tail.rendered = preview.rendered;
+		source->process_tail.rendered_ns = preview.rendered_ns;
 	} else {
 		for (size_t ch = 0; ch < channels; ch++)
 			deque_peek_front(&source->audio_input_buf[ch], source->audio_output_buf[0][ch], size);
@@ -5686,8 +5700,10 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 		const size_t have = source->audio_input_buf[0].size / sizeof(float);
 		const size_t last = have < AUDIO_OUTPUT_FRAMES ? have : AUDIO_OUTPUT_FRAMES;
 		if (last > frozen) {
-			source->vg_missing += last - frozen;
-			source->vg_expired += last - frozen;
+			if (!process || d->rendering) {
+				source->vg_missing += last - frozen;
+				source->vg_expired += last - frozen;
+			}
 			if (d->rendering)
 				source->vg_terminal -= last - frozen;
 			for (size_t ch = 0; ch < channels; ch++)

@@ -154,6 +154,8 @@ static bool ignore_audio(obs_source_t *source, size_t channels, size_t sample_ra
 			deque_pop_front(&source->audio_input_buf[ch], NULL, drop * sizeof(float));
 
 		source->last_audio_input_buf_size = 0;
+		if (source->process_tail.enabled && channels == 2 && sample_rate == 48000)
+			source->vg_expired += drop;
 		source->audio_ts += util_mul_div64(drop, 1000000000ULL, sample_rate);
 		blog(LOG_DEBUG, "[src: %s] ts lag after ignoring: %" PRIu64, name, start_ts - source->audio_ts);
 
@@ -259,12 +261,11 @@ static bool discard_if_stopped(obs_source_t *source, size_t channels)
 #define MAX_AUDIO_SIZE (AUDIO_OUTPUT_FRAMES * sizeof(float))
 
 static inline void discard_audio(struct obs_core_audio *audio, obs_source_t *source, size_t channels,
-				 size_t sample_rate, struct ts_info *ts)
+				 size_t sample_rate, struct ts_info *ts, uint32_t mixers)
 {
 	size_t total_floats = AUDIO_OUTPUT_FRAMES;
 	size_t size;
-	/* debug assert only */
-	UNUSED_PARAMETER(audio);
+	const bool process = source->process_tail.enabled && channels == 2 && sample_rate == 48000;
 
 #if DEBUG_AUDIO == 1
 	bool is_audio_source = source->info.output_flags & OBS_SOURCE_AUDIO;
@@ -287,9 +288,12 @@ static inline void discard_audio(struct obs_core_audio *audio, obs_source_t *sou
 	}
 
 	if (source->audio_ts < (ts->start - 1)) {
-		if (source->audio_pending && source->audio_input_buf[0].size < MAX_AUDIO_SIZE &&
-		    discard_if_stopped(source, channels))
+		const size_t stale = source->audio_input_buf[0].size;
+		if (source->audio_pending && stale < MAX_AUDIO_SIZE && discard_if_stopped(source, channels)) {
+			if (process)
+				source->vg_expired += stale / sizeof(float);
 			return;
+		}
 
 #if DEBUG_AUDIO == 1
 		if (is_audio_source) {
@@ -325,7 +329,47 @@ static inline void discard_audio(struct obs_core_audio *audio, obs_source_t *sou
 	size = total_floats * sizeof(float);
 
 	const size_t rendered = vg_process_tail_read(&source->process_tail, source->audio_ts);
-	if (rendered && !source->audio_pending) {
+	/* No later input is accepted during the drain. A source without
+	 * a read has no committed ranks to retire in this pass. */
+	if (process && audio->drain.rendering && source->audio_pending)
+		return;
+	if (process && !audio->drain.rendering) {
+		const size_t available = source->audio_input_buf[0].size;
+		if (source->audio_input_buf[1].size != available || available % sizeof(float))
+			return;
+
+		/* No consumer and no publication yet. Preserve the timestamp
+		 * with the prefix until ordinary OBS buffering can catch up.
+		 * Never re-arm a hold or stall the callback here. */
+		if (!mixers && source->audio_pending && !audio->fixed_buffer && !audio->buffering_wait_ticks &&
+		    audio->total_buffering_ticks < audio->max_buffering_ticks && !source->vg_restart)
+			return;
+
+		/* A peek is not a pop. An append may have completed the read
+		 * since the snapshot. Expire only its already committed part.
+		 * Buffering ticks discard pre-roll without publishing a mix. */
+		const size_t pop = available < size ? available : size;
+		size_t used = source->audio_pending ? 0 : pop;
+		if (rendered && used > rendered)
+			used = rendered;
+		if (source->vg_frozen && used > source->vg_frozen * sizeof(float))
+			used = source->vg_frozen * sizeof(float);
+		source->vg_frozen = 0;
+		const bool live = !audio->buffering_wait_ticks && (mixers & source->audio_mixers);
+		if (live) {
+			source->vg_expired += (pop - used) / sizeof(float);
+			source->vg_missing += ((source->vg_restart ? pop : size) - used) / sizeof(float);
+		}
+		if (pop < size && !source->vg_restart) {
+			/* Nothing is queued after this pop. The next continuous
+			 * packet may still start inside this retired interval. */
+			const uint32_t debt = (uint32_t)((size - pop) / sizeof(float));
+			source->vg_skip = source->vg_skip > UINT32_MAX - debt ? UINT32_MAX : source->vg_skip + debt;
+		}
+		if (rendered && used && live && source->pcm_discards)
+			observe_pcm_span(source, channels, used, true);
+		size = pop;
+	} else if (rendered && !source->audio_pending) {
 		/* The buffered window can change after rendering. Only retire
 		 * the real prefix consumed by this tick, never scratch zeros. */
 		if (audio->buffering_wait_ticks)
@@ -352,8 +396,10 @@ static inline void discard_audio(struct obs_core_audio *audio, obs_source_t *sou
 		return;
 	}
 
-	for (size_t ch = 0; ch < channels; ch++)
-		deque_pop_front(&source->audio_input_buf[ch], NULL, size);
+	if (size) {
+		for (size_t ch = 0; ch < channels; ch++)
+			deque_pop_front(&source->audio_input_buf[ch], NULL, size);
+	}
 
 	if (!source->audio_input_buf[0].size)
 		vg_process_tail_clear(&source->process_tail);
@@ -848,7 +894,7 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 					   source->audio_pending, audio->buffering_wait_ticks != 0);
 		VGDX("retire", source, ts.start, ts.end, source->audio_ts, source->audio_input_buf[0].size / sizeof(float),
 		     source->audio_pending, audio->buffering_wait_ticks, source->audio_mixers, audio->drain.rendering);
-		discard_audio(audio, source, channels, sample_rate, &ts);
+		discard_audio(audio, source, channels, sample_rate, &ts, mixers);
 		if (o)
 			o->after = source->audio_input_buf[0].size / sizeof(float);
 		if (races && races->active)
