@@ -1689,6 +1689,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 	int64_t sync_offset;
 	bool using_direct_ts = false;
 	bool push_back = false;
+	uint32_t process_gap = 0;
 	const bool process = source->process_tail.enabled && sample_rate == 48000 &&
 			     audio_output_get_channels(obs->audio.audio) == 2;
 
@@ -1728,14 +1729,21 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 	} else if (source->next_audio_ts_min != 0) {
 		diff = uint64_diff(source->next_audio_ts_min, in.timestamp);
 
-		/* smooth audio if within threshold */
+		/* Process loopback can advance its QPC clock when the owner
+		 * reopens a render stream without changing PID. Smoothing a
+		 * real gap dates every following packet too early. Keep the
+		 * direct date for placement, including the second append test. */
+		if (process && using_direct_ts && in.timestamp > source->next_audio_ts_min &&
+		    diff < TS_SMOOTHING_THRESHOLD)
+			process_gap = (uint32_t)conv_time_to_frames(sample_rate, diff);
+
 		if (diff > MAX_TS_VAR && !using_direct_ts)
 			handle_ts_jump(source, source->next_audio_ts_min, in.timestamp, diff, os_time);
-		else if (diff < TS_SMOOTHING_THRESHOLD) {
+		else if (diff < TS_SMOOTHING_THRESHOLD && !process_gap) {
 			if (source->async_unbuffered && source->async_decoupled)
 				source->timing_adjust = os_time - in.timestamp;
 			in.timestamp = source->next_audio_ts_min;
-		} else {
+		} else if (!process_gap) {
 			blog(LOG_DEBUG,
 			     "Audio timestamp for '%s' exceeded TS_SMOOTHING_THRESHOLD, diff=%" PRIu64
 			     " ns, expected %" PRIu64 ", input %" PRIu64,
@@ -1771,7 +1779,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 	} else if (source->next_audio_sys_ts_min) {
 		diff = uint64_diff(source->next_audio_sys_ts_min, in.timestamp);
 
-		if (diff < TS_SMOOTHING_THRESHOLD) {
+		if (diff < TS_SMOOTHING_THRESHOLD && !process_gap) {
 			push_back = true;
 
 		} else if (diff > MAX_TS_VAR) {
@@ -1808,8 +1816,14 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 		if ((source->vg_epoch || process) && source->vg_skip) {
 			/* The prior short prefix has already been consumed at its
 			 * true time. Do not shift a late suffix into the next window. */
-			if (!push_back)
+			/* A forward gap can cover all or part of an already
+			 * retired interval. Never replay the overlapping suffix. */
+			if (process_gap && process_gap < source->vg_skip) {
+				source->vg_skip -= process_gap;
+				push_back = true;
+			} else if (!push_back) {
 				source->vg_skip = 0;
+			}
 			const uint32_t skip = source->vg_skip < in.frames ? source->vg_skip : in.frames;
 			source->vg_skip -= skip;
 			source->vg_expired += skip;
