@@ -669,7 +669,11 @@ static void wc_tick(void *data, float seconds)
 
 		const bool cursor_hidden = foreground_pid && target_pid && foreground_pid != target_pid;
 		wc->capture.cursor_hidden = cursor_hidden;
-		if (wc->capture_winrt && !wc->exports.winrt_capture_show_cursor(wc->capture_winrt, !cursor_hidden)) {
+		// The Desktop selects WGC by exact priority. Keep its explicit cursor opt-out
+		// across foreground changes without changing the existing executable-priority path.
+		const bool cursor_disabled = strict && wc->priority == WINDOW_PRIORITY_EXACT && !wc->cursor;
+		if (wc->capture_winrt &&
+		    !wc->exports.winrt_capture_show_cursor(wc->capture_winrt, !cursor_hidden && !cursor_disabled)) {
 			force_reset(wc);
 			if (wc->hooked) {
 				wc->hooked = false;
