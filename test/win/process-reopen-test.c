@@ -150,7 +150,10 @@ static void check_jitter(bool epoch)
 		uint64_t grid = start + p * 10000000ULL;
 		push(p, grid + (p % 2 ? 20834 : 0));
 		uint64_t frontier = grid + 10000000 + (p ? 20834 : 0);
-		CHECK(item.next_audio_ts_min == frontier && item.next_audio_sys_ts_min == frontier);
+		/* First placement initializes the system cursor at the queue
+		 * head. Only subsequent packets leave it at the next date. */
+		CHECK(item.next_audio_ts_min == frontier);
+		CHECK(item.next_audio_sys_ts_min == (p ? frontier : start));
 		CHECK(item.audio_input_buf[0].size == ((p + 1) * 480 + (p != 0)) * sizeof(float));
 	}
 	CHECK(!item.vg_expired && !item.vg_skip && item.audio_ts == start);
