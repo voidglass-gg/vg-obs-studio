@@ -7,7 +7,6 @@
 #include <util/platform.h>
 #include <util/windows/HRError.hpp>
 #include <util/windows/ComPtr.hpp>
-#include <util/windows/WinHandle.hpp>
 #include <util/windows/CoTaskMemPtr.hpp>
 #include <util/windows/win-version.h>
 #include <util/windows/window-helpers.h>
@@ -17,11 +16,19 @@
 #include <atomic>
 #include <cinttypes>
 #include <mutex>
+#include <memory>
 
 #include <audioclientactivationparams.h>
 #include <avrt.h>
 #include <RTWorkQ.h>
 #include <wrl/implements.h>
+
+#include "process-loopback.hpp"
+#include "wasapi-observation.hpp"
+
+#define VGDX_STREAM L"capture"
+#define VGDX_CAPACITY 32768
+#include "../../libobs/obs-vg-trace.h"
 
 using namespace std;
 
@@ -168,6 +175,12 @@ class WASAPISource {
 	HWND capture_window = nullptr;
 	bool hooked = false;
 	DWORD process_id = 0;
+	std::unique_ptr<ProcessLoopback> processTarget;
+	bool submitted_process_pcm = false;
+	bool observe_pcm = false;
+	uint64_t capture_generation = 0;
+	WasapiObservation observation;
+	std::atomic<uint64_t> observedFrames{0};
 	const SourceType sourceType;
 	std::atomic<bool> useDeviceTiming = false;
 	std::atomic<bool> isDefaultDevice = false;
@@ -288,6 +301,7 @@ public:
 	void OnRestart();
 
 	HWND GetHookedWindow();
+	bool ProcessStatus(calldata_t *cd);
 
 	void SetRerouteTarget(obs_source_t *target)
 	{
@@ -310,6 +324,9 @@ WASAPISource::WASAPISource(obs_data_t *settings, obs_source_t *source_, SourceTy
 	}
 
 	UpdateSettings(BuildUpdateParams(settings));
+	observe_pcm = obs_data_get_bool(settings, "voidglass_observe_pcm");
+	if (sourceType == SourceType::ProcessOutput && obs_data_get_bool(settings, "voidglass_process_identity"))
+		processTarget = std::make_unique<ProcessLoopback>(executable, window_class, title);
 	LogSettings();
 
 	idleSignal = CreateEvent(nullptr, true, false, nullptr);
@@ -362,7 +379,9 @@ WASAPISource::WASAPISource(obs_data_t *settings, obs_source_t *source_, SourceTy
 	struct win_version_info ver;
 	get_win_ver(&ver);
 	if (win_version_compare(&ver, &win1703) >= 0)
-		rtwq_supported = rtwq_module != NULL;
+		// Recorder process capture must observe exit even without an audio
+		// callback. Use the existing capture worker with its 10 ms poll.
+		rtwq_supported = rtwq_module != NULL && !processTarget;
 
 	if (rtwq_supported) {
 		rtwq_unlock_work_queue = (PFN_RtwqUnlockWorkQueue)GetProcAddress(rtwq_module, "RtwqUnlockWorkQueue");
@@ -828,16 +847,22 @@ void WASAPISource::Initialize()
 	if (sourceType == SourceType::ProcessOutput) {
 		device_name = "[VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK]";
 
-		window = ms_find_window(INCLUDE_MINIMIZED, priority, window_class.c_str(), title.c_str(),
-					executable.c_str());
-		if (!window)
-			throw "Failed to find window";
+		if (processTarget) {
+			if (!processTarget->Acquire())
+				throw "No unambiguous live process for the Recorder selector";
+			process_id = processTarget->Pid();
+		} else {
+			window = ms_find_window(INCLUDE_MINIMIZED, priority, window_class.c_str(), title.c_str(),
+						executable.c_str());
+			if (!window)
+				throw "Failed to find window";
 
-		DWORD dwProcessId = 0;
-		if (!GetWindowThreadProcessId(window, &dwProcessId))
-			throw "Failed to get process id of window";
+			DWORD dwProcessId = 0;
+			if (!GetWindowThreadProcessId(window, &dwProcessId))
+				throw "Failed to get process id of window";
 
-		process_id = dwProcessId;
+			process_id = dwProcessId;
+		}
 	} else {
 		device = InitDevice(enumerator, isDefaultDevice, sourceType, device_id);
 
@@ -850,7 +875,20 @@ void WASAPISource::Initialize()
 						      speakers, format, sampleRate);
 	if (sourceType == SourceType::DeviceOutput)
 		ClearBuffer(device);
+	if (processTarget && !processTarget->Alive())
+		throw "Process exited during activation";
 	ComPtr<IAudioCaptureClient> temp_capture = InitCapture(temp_client, receiveSignal);
+	if (processTarget && !processTarget->Alive()) {
+		temp_client->Stop();
+		throw "Process exited during startup";
+	}
+
+	++capture_generation;
+	VGDX("device", source, process_id, capture_generation, sampleRate, useDeviceTiming, 0, 0, 0, 0);
+	VGDX(obs_source_get_name(source), source, process_id, capture_generation, 0, 0, 0, 0, 0, 0);
+	submitted_process_pcm = false;
+	observation = {};
+	observedFrames.store(0);
 
 	client = std::move(temp_client);
 	capture = std::move(temp_capture);
@@ -879,7 +917,15 @@ void WASAPISource::Initialize()
 	blog(LOG_INFO, "WASAPI: Device '%s' [%" PRIu32 " Hz] initialized (source: %s)", device_name.c_str(), sampleRate,
 	     obs_source_get_name(source));
 
-	if (window && ConfirmHook(window)) {
+	if (processTarget && ConfirmHook(nullptr)) {
+		calldata_t data = {};
+		calldata_set_ptr(&data, "source", source);
+		calldata_set_string(&data, "title", processTarget->title.c_str());
+		calldata_set_string(&data, "class", processTarget->window_class.c_str());
+		calldata_set_string(&data, "executable", processTarget->executable.c_str());
+		signal_handler_signal(obs_source_get_signal_handler(source), "hooked", &data);
+		calldata_free(&data);
+	} else if (window && ConfirmHook(window)) {
 		signal_handler_t *sh = obs_source_get_signal_handler(source);
 		calldata_t data = {0};
 		struct dstr title = {0};
@@ -974,7 +1020,12 @@ bool WASAPISource::ProcessCaptureData()
 	UINT captureSize = 0;
 
 	while (true) {
-		if (sourceType == SourceType::ProcessOutput && !IsWindow(GetCaptureWindow())) {
+		if (processTarget && !processTarget->Alive()) {
+			blog(LOG_INFO, "WASAPI: Recorder target exited or unverifiable (source: %s)",
+			     obs_source_get_name(source));
+			return false;
+		}
+		if (sourceType == SourceType::ProcessOutput && !processTarget && !IsWindow(GetCaptureWindow())) {
 			blog(LOG_WARNING, "[WASAPISource::ProcessCaptureData] window disappeared");
 			return false;
 		}
@@ -1004,6 +1055,11 @@ bool WASAPISource::ProcessCaptureData()
 			return false;
 		}
 
+		VGDX("get", source, ts, pos, frames, flags, sampleRate, capture_generation, process_id, 0);
+		if (processTarget && !processTarget->Alive()) {
+			capture->ReleaseBuffer(frames);
+			return false;
+		}
 		if (!sawBadTimestamp && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) {
 			blog(LOG_WARNING, "[WASAPISource::ProcessCaptureData]"
 					  " Timestamp error!");
@@ -1036,6 +1092,7 @@ bool WASAPISource::ProcessCaptureData()
 				data.timestamp -= util_mul_div64(frames, UINT64_C(1000000000), sampleRate);
 		}
 
+		VGDX("offer", source, ts, pos, data.timestamp, frames, flags, capture_generation, process_id, 0);
 		if (reroute_target) {
 			obs_source_t *target = obs_weak_source_get_source(reroute_target);
 
@@ -1045,8 +1102,14 @@ bool WASAPISource::ProcessCaptureData()
 			}
 		} else {
 			obs_source_output_audio(source, &data);
+			if (processTarget && frames)
+				submitted_process_pcm = true;
 		}
 
+		if (observe_pcm) {
+			observation.Observe(data, pos, ts, flags);
+			observedFrames.store(observation.frames, std::memory_order_relaxed);
+		}
 		capture->ReleaseBuffer(frames);
 	}
 
@@ -1304,6 +1367,17 @@ bool WASAPISource::ConfirmHook(HWND window)
 
 void WASAPISource::ClearHook(bool notify)
 {
+	/* Only a proven exit of the pinned owner can seal its submitted PCM.
+	 * A normal stop, a lost window or an unverifiable handle cannot. */
+	if (notify && client && submitted_process_pcm && processTarget && processTarget->Exited()) {
+		calldata_t cd = {};
+		proc_handler_call(obs_source_get_proc_handler(source), "voidglass_process_audio_end", &cd);
+		calldata_free(&cd);
+		submitted_process_pcm = false;
+	}
+	if (observe_pcm && client)
+		observation.Report(obs_source_get_name(source), capture_generation, process_id,
+				   processTarget ? processTarget->Creation() : 0, sampleRate);
 	bool was_hooked;
 	{
 		const std::lock_guard<std::mutex> lock(window_mutex);
@@ -1320,6 +1394,26 @@ void WASAPISource::ClearHook(bool notify)
 	calldata_set_ptr(&data, "source", source);
 	signal_handler_signal(sh, "unhooked", &data);
 	calldata_free(&data);
+}
+
+bool WASAPISource::ProcessStatus(calldata_t *cd)
+{
+	if (!processTarget)
+		return false;
+
+	const std::lock_guard<std::mutex> lock(window_mutex);
+	const bool live = hooked && processTarget->Alive();
+	calldata_set_bool(cd, "hooked", live);
+	calldata_set_string(cd, "title", live ? processTarget->title.c_str() : "");
+	calldata_set_string(cd, "class", live ? processTarget->window_class.c_str() : "");
+	calldata_set_string(cd, "executable", live ? processTarget->executable.c_str() : "");
+	if (live && observe_pcm) {
+		calldata_set_int(cd, "voidglass_pid", processTarget->Pid());
+		calldata_set_int(cd, "voidglass_creation", processTarget->Creation());
+		calldata_set_int(cd, "voidglass_capture_generation", capture_generation);
+		calldata_set_int(cd, "voidglass_frames", observedFrames.load(std::memory_order_relaxed));
+	}
+	return true;
 }
 
 HWND WASAPISource::GetHookedWindow()
@@ -1364,6 +1458,9 @@ static void wasapi_get_hooked(void *data, calldata_t *cd)
 	WASAPISource *wasapi_source = reinterpret_cast<WASAPISource *>(data);
 
 	if (!wasapi_source)
+		return;
+
+	if (wasapi_source->ProcessStatus(cd))
 		return;
 
 	const HWND hwnd = wasapi_source->GetHookedWindow();

@@ -43,6 +43,10 @@
 #include <libavutil/channel_layout.h>
 #include <libavutil/mastering_display_metadata.h>
 
+#define VGDX_STREAM L"helper"
+#define VGDX_CAPACITY 128
+#include "../../../libobs/obs-vg-trace.h"
+
 #define ANSI_COLOR_RED "\x1b[0;91m"
 #define ANSI_COLOR_MAGENTA "\x1b[0;95m"
 #define ANSI_COLOR_RESET "\x1b[0m"
@@ -237,7 +241,9 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 	vg_guard_begin_trailer(ffm->guard);
 #endif
 	if (ffm->initialized) {
+		VGDX("trailer", ffm->params.has_video, input_complete, 0, 0, 0, 0, 0, 0, 0);
 		const int ret = av_write_trailer(ffm->output);
+		VGDX("trailerEnd", ffm->params.has_video, ret, 0, 0, 0, 0, 0, 0, 0);
 		if (strict || ffm->io.active) {
 			if (ret < 0) {
 				fprintf(stderr, "voidglass mux error: write trailer: %s\n", av_err2str(ret));
@@ -279,6 +285,8 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 	if (ffm->params.seal && vg_guard_close_writer(ffm->guard, &facts) < 0)
 		success = false;
 	const bool physical = success && ffm->initialized && input_complete;
+	if (ffm->params.seal)
+		VGDX("guardClosed", ffm->params.has_video, physical, 0, 0, 0, 0, 0, 0, 0);
 #endif
 	free_avformat(ffm);
 
@@ -339,6 +347,7 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 			       input_complete && success && bytes >= 0);
 	}
 #endif
+	VGDX("free", ffm->params.has_video, success, 0, 0, 0, 0, 0, 0, 0);
 	memset(ffm, 0, sizeof(*ffm));
 	return success;
 }
@@ -959,7 +968,9 @@ error:
 	fail_file_output(&ffm->io);
 close_file:
 	free(chunk);
-	if (fclose(ffm->io.output_file) != 0 && !os_atomic_load_bool(&ffm->io.output_error)) {
+	const int close_result = fclose(ffm->io.output_file);
+	VGDX("fclose", ffm->params.has_video, close_result, 0, 0, 0, 0, 0, 0, 0);
+	if (close_result != 0 && !os_atomic_load_bool(&ffm->io.output_error)) {
 		fprintf(stderr, "voidglass mux error: close file '%s': %s\n", ffm->params.printable_file.array,
 			strerror(errno ? errno : EIO));
 		fail_file_output(&ffm->io);
@@ -1487,6 +1498,7 @@ int main(int argc, char *argv[])
 	setvbuf(stderr, NULL, _IONBF, 0);
 
 	ret = ffmpeg_mux_init(&ffm, argc, argv);
+	VGDX("helper", ffm.params.has_video, ret, ffm.params.tracks, 0, 0, 0, 0, 0, 0);
 	if (ret != FFM_SUCCESS) {
 		fprintf(stderr, "Couldn't initialize muxer\n");
 		return ret;

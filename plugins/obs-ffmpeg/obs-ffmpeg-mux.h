@@ -24,6 +24,9 @@ struct ffmpeg_muxer {
 	obs_output_t *output;
 	os_process_pipe_t *pipe;
 	int64_t stop_ts;
+	int64_t vg_pcm_cut_us;
+	uint64_t vg_file_cut_ns;
+	bool vg_file_profile;
 	uint64_t total_bytes;
 	bool sent_headers;
 	volatile bool active;
@@ -54,6 +57,7 @@ struct ffmpeg_muxer {
 	int64_t audio_dts_offsets[MAX_AUDIO_MIXES];
 	bool split_file_ready;
 	volatile bool manual_split;
+	volatile bool vg_drain_aborted;
 
 	/* these are accessed both by replay buffer and by HLS */
 	pthread_t mux_thread;

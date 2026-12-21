@@ -310,6 +310,10 @@ extern void obs_display_free(struct obs_display *display);
 /* core */
 
 #include "obs-audio-sample-clock.h"
+#include "obs-process-tail.h"
+#include "obs-pcm-race.h"
+#include "obs-vg-reserve.h"
+#include "obs-vg-drain.h"
 
 struct obs_vframe_info {
 	uint64_t timestamp;
@@ -454,6 +458,10 @@ struct obs_core_audio {
 	struct deque buffered_timestamps;
 	uint64_t buffering_wait_ticks;
 	int total_buffering_ticks;
+	struct vg_reserve_core vg_reserve;
+	pthread_mutex_t vg_control;
+	struct vg_drain drain;
+	bool vg_probe;
 	int max_buffering_ticks;
 	bool fixed_buffer;
 
@@ -575,6 +583,8 @@ struct obs_core {
 	 * clean and organized */
 	struct obs_core_video video;
 	struct obs_core_audio audio;
+	long vg_last_epoch;
+	bool vg_lab_registered;
 	struct obs_core_data data;
 	struct obs_core_hotkeys hotkeys;
 
@@ -808,6 +818,26 @@ struct media_action {
 	};
 };
 
+/* Passive qualification counters for short buffers retired by the A/V mixer.
+ * Set before publication, written with audio_buf_mutex, read after unlink. */
+#define VG_PCM_MAX_DISCARDS 32
+struct vg_pcm_discard {
+	uint64_t pending_ns;
+	uint64_t cleared_ns;
+	size_t frames;
+	size_t nonzero;
+	size_t last_nonzero;
+	bool valid;
+};
+
+struct vg_pcm_discards {
+	uint64_t pending_ns;
+	size_t count;
+	struct vg_pcm_discard items[VG_PCM_MAX_DISCARDS];
+	size_t tail_count;
+	struct vg_pcm_discard tails[VG_PCM_MAX_DISCARDS];
+};
+
 struct obs_source {
 	struct obs_context_data context;
 	struct obs_source_info info;
@@ -871,6 +901,13 @@ struct obs_source {
 	uint64_t audio_ts;
 	struct deque audio_input_buf[MAX_AUDIO_CHANNELS];
 	size_t last_audio_input_buf_size;
+	struct vg_pcm_discards *pcm_discards;
+	struct vg_process_tail process_tail;
+	long vg_epoch;
+	bool vg_restart, vg_injected;
+	uint64_t vg_rejected, vg_missing, vg_late, vg_terminal, vg_expired, vg_probe_after;
+	uint32_t vg_skip, vg_frozen;
+	uint64_t vg_due;
 	DARRAY(struct audio_action) audio_actions;
 	float *audio_output_buf[MAX_AUDIO_MIXES][MAX_AUDIO_CHANNELS];
 	float *audio_mix_buf[MAX_AUDIO_CHANNELS];
@@ -1005,6 +1042,8 @@ struct obs_source {
 
 	/* canvas this source belongs to (only used for scenes) */
 	obs_weak_canvas_t *canvas;
+
+	struct vg_pcm_races *pcm_races;
 };
 
 extern struct obs_source_info *get_source_info(const char *id);
@@ -1129,7 +1168,7 @@ extern float obs_source_get_target_volume(obs_source_t *source, obs_source_t *ta
 extern uint64_t obs_source_get_last_async_ts(const obs_source_t *source);
 
 extern void obs_source_audio_render(obs_source_t *source, uint32_t mixers, size_t channels, size_t sample_rate,
-				    size_t size);
+				    size_t size, uint64_t mix_start, uint64_t mix_end);
 
 extern void add_alignment(struct vec2 *v, uint32_t align, int cx, int cy);
 
@@ -1231,6 +1270,9 @@ struct obs_output {
 	int64_t video_offsets[MAX_OUTPUT_VIDEO_ENCODERS];
 	int64_t audio_offsets[MAX_OUTPUT_AUDIO_ENCODERS];
 	int64_t highest_audio_ts;
+	long vg_epoch;
+	volatile long vg_dispatch; /* 0 idle, 1 queued/running, 2 terminal detached */
+	bool vg_initialized;      /* packet offsets established, under interleaved_mutex */
 	int64_t highest_video_ts[MAX_OUTPUT_VIDEO_ENCODERS];
 	pthread_t end_data_capture_thread;
 	os_event_t *stopping_event;
@@ -1419,6 +1461,7 @@ struct obs_encoder {
 	struct deque audio_input_buffer[MAX_AV_PLANES];
 	struct obs_pcm_clock pcm_clock;
 	struct obs_pcm_provenance_pool *pcm_provenance;
+	struct vg_pcm_probe *pcm_probe;
 	bool pcm_provenance_enabled;
 	bool mux_proof_enabled;
 	bool mux_proof_diagnostics;

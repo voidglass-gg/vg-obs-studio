@@ -23,9 +23,14 @@
 #ifdef _WIN32
 #include <windows.h>
 #include "util/windows/win-version.h"
+#include "../../libobs/util/vg-pipe-watch.h"
 #endif
 
 #include <libavformat/avformat.h>
+
+#define VGDX_STREAM L"mux"
+#define VGDX_CAPACITY 32768
+#include "../../libobs/obs-vg-trace.h"
 
 #define do_log(level, format, ...) \
 	blog(level, "[ffmpeg muxer: '%s'] " format, obs_output_get_name(stream->output), ##__VA_ARGS__)
@@ -199,12 +204,15 @@ static int voidglass_finish_helper(struct ffmpeg_muxer *stream)
 		return FFM_ERROR;
 
 	/* Close stdin first so the helper can finish writing and close stderr. */
+	VGDX("closeIn", stream->output, stream->audio_only, 0, 0, 0, 0, 0, 0, 0);
 	const bool input_closed = os_process_pipe_close_input(stream->pipe);
+	VGDX("stdinClosed", stream->output, input_closed, 0, 0, 0, 0, 0, 0, 0);
 	if (stream->stderr_thread_started) {
 		pthread_join(stream->stderr_thread, NULL);
 		stream->stderr_thread_started = false;
 	}
 	int code = os_process_pipe_destroy(stream->pipe);
+	VGDX("helperExit", stream->output, code, 0, 0, 0, 0, 0, 0, 0);
 	stream->pipe = NULL;
 	if (!input_closed && dstr_is_empty(&stream->helper_error))
 		dstr_copy(&stream->helper_error, "could not close mux helper stdin");
@@ -325,6 +333,66 @@ static bool proof_uuid(const char *text, uint8_t bytes[16])
 }
 #endif
 
+#ifdef _WIN32
+static bool vg_file_profile(struct ffmpeg_muxer *stream, const char *path)
+{
+	const char *ext = strrchr(path, '.');
+	if (!stream->file_opened_event || stream->audio_only || stream->split_file || !ext || astrcmpi(ext, ".mkv") ||
+	    !obs_output_get_video_encoder(stream->output) || obs_output_get_video_encoder2(stream->output, 1))
+		return false;
+	bool audio = false;
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; ++i) {
+		obs_encoder_t *enc = obs_output_get_audio_encoder(stream->output, i);
+		if (!enc)
+			continue;
+		if (strcmp(obs_encoder_get_id(enc), "ffmpeg_aac") || obs_encoder_get_sample_rate(enc) != 48000 ||
+		    obs_encoder_get_frame_size(enc) != 1024)
+			return false;
+		audio = true;
+	}
+	return audio;
+}
+
+/* Publish an immutable ns threshold via stopping, separate from the
+ * graph-only PCM cut. A force request never turns into a clean EOF. */
+static void vg_file_cut(void *data, calldata_t *cd)
+{
+	struct ffmpeg_muxer *stream = data;
+	int64_t cut = 0;
+	if (stopping(stream) && stream->vg_file_cut_ns)
+		cut = os_atomic_load_bool(&stream->vg_drain_aborted) ? -1 : (int64_t)stream->vg_file_cut_ns;
+	calldata_set_int(cd, "cut", cut);
+}
+#endif
+
+static void vg_bind_cut(void *data, calldata_t *cd)
+{
+	struct ffmpeg_muxer *stream = data;
+	stream->vg_pcm_cut_us = calldata_int(cd, "cut") / 1000;
+	os_atomic_set_bool(&stream->vg_drain_aborted, false);
+}
+
+static bool vg_bounded_aac(const struct ffmpeg_muxer *stream, const struct encoder_packet *packet)
+{
+	if (packet->type == OBS_ENCODER_AUDIO && stream->vg_file_cut_ns && packet->audio_sample_timestamp)
+		return packet->audio_sample_timestamp < stream->vg_file_cut_ns;
+	/* System DTS includes priming. The graph already clipped the PCM
+	 * before sending these units. Only video or the companion EOF may
+	 * close this mux, including for a short final AAC frame. */
+	return packet->type == OBS_ENCODER_AUDIO && stream->vg_pcm_cut_us &&
+	       stream->vg_pcm_cut_us == stream->stop_ts;
+}
+
+static void vg_mka_eof(void *data, calldata_t *cd)
+{
+	struct ffmpeg_muxer *stream = data;
+	if (stream->audio_only && active(stream) && stopping(stream) &&
+	    stream->stop_ts == calldata_int(cd, "cut") / 1000) {
+		VGDX("mkaEof", stream->output, stream->stop_ts, 0, 0, 0, 0, 0, 0, 0);
+		deactivate(stream, calldata_bool(cd, "failed") ? OBS_OUTPUT_ENCODE_ERROR : 0);
+	}
+}
+
 static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 {
 	struct ffmpeg_muxer *stream = bzalloc(sizeof(*stream));
@@ -382,6 +450,12 @@ observation_configured:;
 	proc_handler_add(ph, "void split_file(out bool split_file_enabled)", split_file_proc, stream);
 
 #ifdef _WIN32
+	char lab[2];
+	if (GetEnvironmentVariableA("VOIDGLASS_LAB_RESERVE", lab, sizeof lab) == 1 && lab[0] == '1') {
+		proc_handler_add(ph, "void vg_lab_mux_cut(int cut)", vg_bind_cut, stream);
+		if (stream->audio_only)
+			proc_handler_add(ph, "void vg_lab_mka_eof(int cut, bool failed)", vg_mka_eof, stream);
+	}
 	if (!stream->is_network && (stream->audio_only || obs_data_get_bool(settings, "voidglass_exclusive"))) {
 		char *name = os_generate_uuid();
 		HANDLE event = CreateEventA(NULL, TRUE, FALSE, name);
@@ -395,6 +469,8 @@ observation_configured:;
 		}
 
 		stream->file_opened_event = event;
+		if (!stream->audio_only)
+			proc_handler_add(ph, "void vg_file_cut(out int cut)", vg_file_cut, stream);
 		stream->file_opened_event_name = name;
 		if (stream->temporal_frequency && obs_data_get_bool(settings, "voidglass_temporal_seal")) {
 			char ack_name[75];
@@ -747,6 +823,14 @@ void start_pipe(struct ffmpeg_muxer *stream, const char *path)
 		build_command_line(stream, &args, path);
 	dstr_copy(&stream->path, path);
 	stream->pipe = os_process_pipe_create2(args, "w");
+#ifdef _WIN32
+	if (stream->pipe && stream->file_opened_event && !stream->audio_only &&
+	    !vg_watch_video_pipe(stream->pipe, stream->output)) {
+		os_process_pipe_close_input(stream->pipe);
+		os_process_pipe_destroy(stream->pipe);
+		stream->pipe = NULL;
+	}
+#endif
 	os_process_args_destroy(args);
 }
 
@@ -1039,6 +1123,12 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 	}
 #endif
 
+#ifdef _WIN32
+	stream->vg_file_profile = vg_file_profile(stream, path);
+	stream->vg_file_cut_ns = 0;
+	os_atomic_set_bool(&stream->vg_drain_aborted, false);
+#endif
+
 	/* write headers and start capture */
 	os_atomic_set_bool(&stream->active, true);
 	os_atomic_set_bool(&stream->capturing, true);
@@ -1155,7 +1245,9 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 			    !opened || !stream->helper_closed_file ||
 			    (stream->terminal_ack && stream->temporal_frequency && !stream->terminal_media_ok)) {
 				if (dstr_is_empty(&stream->helper_error)) {
-					if (stream->audio_only && !stream->sent_headers && !opened && !code && ret == FFM_ERROR)
+					if (code && os_atomic_load_bool(&stream->vg_drain_aborted))
+						dstr_copy(&stream->helper_error, "forced stop interrupted the experimental A/V drain");
+					else if (stream->audio_only && !stream->sent_headers && !opened && !code && ret == FFM_ERROR)
 						dstr_copy(&stream->helper_error, "MKA stopped before its first media packet");
 					else if (stream->terminal_ack && stream->temporal_frequency && !stream->terminal_media_ok)
 						dstr_copy(&stream->helper_error, "missing or invalid scoped media finalization receipt");
@@ -1208,8 +1300,20 @@ void ffmpeg_mux_stop(void *data, uint64_t ts)
 {
 	struct ffmpeg_muxer *stream = data;
 
+	/* A forced stop can race a deferred packet already in the pipe.
+	 * Keep the graph cutoff immutable. Let the packet owner close the
+	 * helper on its next delivery, without confirming a truncated file. */
+	if (!ts && !stream->audio_only && stopping(stream) && (stream->vg_pcm_cut_us || stream->vg_file_cut_ns)) {
+		os_atomic_set_bool(&stream->vg_drain_aborted, true);
+		VGDX("muxAbort", stream->output, stream->vg_pcm_cut_us, 0, 0, 0, 0, 0, 0, 0);
+		return;
+	}
+
 	if (capturing(stream) || ts == 0) {
+		if (ts && stream->vg_file_profile && !stream->vg_pcm_cut_us)
+			stream->vg_file_cut_ns = ts;
 		stream->stop_ts = (int64_t)ts / 1000LL;
+		VGDX("muxStop", stream->output, ts, stream->audio_only, 0, 0, 0, 0, 0, 0);
 		os_atomic_set_bool(&stream->stopping, true);
 		os_atomic_set_bool(&stream->capturing, false);
 	}
@@ -1637,7 +1741,7 @@ static void ffmpeg_mux_data(void *data, struct encoder_packet *packet)
 
 	/* Close the waiting helper without creating a header-only MKA when
 	 * the stop cutoff precedes the first AAC packet. */
-	if (stream->audio_only && !stream->sent_headers && stopping(stream) &&
+	if (stream->audio_only && !stream->sent_headers && stopping(stream) && !vg_bounded_aac(stream, packet) &&
 	    packet->sys_dts_usec >= stream->stop_ts) {
 		deactivate(stream, 0);
 		return;
@@ -1683,7 +1787,13 @@ static void ffmpeg_mux_data(void *data, struct encoder_packet *packet)
 	}
 
 	if (stopping(stream)) {
-		if (packet->sys_dts_usec >= stream->stop_ts) {
+		if (os_atomic_load_bool(&stream->vg_drain_aborted)) {
+			deactivate(stream, OBS_OUTPUT_ENCODE_ERROR);
+			return;
+		}
+		if (packet->sys_dts_usec >= stream->stop_ts && !vg_bounded_aac(stream, packet)) {
+			VGDX("threshold", stream->output, packet->encoder, packet->type, packet->pts,
+			     packet->sys_dts_usec, stream->stop_ts, packet->track_idx, 0, 0);
 			deactivate(stream, 0);
 			return;
 		}
@@ -1705,6 +1815,8 @@ static void ffmpeg_mux_data(void *data, struct encoder_packet *packet)
 		ts_offset_update(stream, packet);
 
 	if (write_packet(stream, packet)) {
+		VGDX("write", stream->output, packet->encoder, packet->type, packet->pts,
+		     packet->sys_dts_usec, packet->dts_usec, packet->size, stream->audio_only, packet->track_idx);
 #ifdef _WIN32
 		/* The encoder or interleaver owns this packet during the notification.
 		 * A successful pipe write is not proof of file finalization. */

@@ -21,11 +21,17 @@
 #include <util/dstr.h>
 #include <obs-module.h>
 
+#include <inttypes.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/sha.h>
 #include <libavformat/avformat.h>
 
 #include "obs-ffmpeg-formats.h"
 #include "obs-ffmpeg-compat.h"
+
+#define VGDX_STREAM L"aac"
+#define VGDX_CAPACITY 32768
+#include "../../libobs/obs-vg-trace.h"
 
 #define do_log(level, format, ...) \
 	blog(level, "[FFmpeg %s encoder: '%s'] " format, enc->type, obs_encoder_get_name(enc->encoder), ##__VA_ARGS__)
@@ -53,6 +59,7 @@ struct enc_encoder {
 
 	int frame_size; /* pretty much always 1024 for AAC */
 	int frame_size_bytes;
+	bool draining;
 };
 
 static const char *aac_getname(void *unused)
@@ -344,35 +351,20 @@ static void *flac_create(obs_data_t *settings, obs_encoder_t *encoder)
 	return enc_create(settings, encoder, "flac", NULL, AV_SAMPLE_FMT_S16);
 }
 
-static bool do_encode(struct enc_encoder *enc, struct encoder_packet *packet, bool *received_packet)
+static bool receive_packet(struct enc_encoder *enc, struct encoder_packet *packet, bool *received_packet, int ret)
 {
 	AVRational time_base = {1, enc->context->sample_rate};
 	AVPacket avpacket = {0};
 	int got_packet;
-	int ret;
-	int channels;
-
-	enc->aframe->nb_samples = enc->frame_size;
-	enc->aframe->pts =
-		av_rescale_q(enc->total_samples, (AVRational){1, enc->context->sample_rate}, enc->context->time_base);
-	enc->aframe->ch_layout = enc->context->ch_layout;
-	channels = enc->context->ch_layout.nb_channels;
-	ret = avcodec_fill_audio_frame(enc->aframe, channels, enc->context->sample_fmt, enc->samples[0],
-				       enc->frame_size_bytes * channels, 1);
-	if (ret < 0) {
-		warn("avcodec_fill_audio_frame failed: %s", av_err2str(ret));
-		return false;
-	}
-
-	enc->total_samples += enc->frame_size;
-
-	ret = avcodec_send_frame(enc->context, enc->aframe);
 	if (ret == 0)
 		ret = avcodec_receive_packet(enc->context, &avpacket);
 
 	got_packet = (ret == 0);
 
-	if (ret == AVERROR_EOF || ret == AVERROR(EAGAIN))
+	if (enc->draining)
+		VGDX(ret == AVERROR_EOF ? "eof" : "receive", enc->encoder, ret, avpacket.pts,
+		     avpacket.dts, avpacket.size, enc->total_samples, 0, 0, 0);
+	if (ret == AVERROR_EOF || (!enc->draining && ret == AVERROR(EAGAIN)))
 		ret = 0;
 	if (ret < 0) {
 		warn("avcodec_encode_audio2 failed: %s", av_err2str(ret));
@@ -394,6 +386,24 @@ static bool do_encode(struct enc_encoder *enc, struct encoder_packet *packet, bo
 	packet->keyframe = true;
 	packet->timebase_num = 1;
 	packet->timebase_den = (int32_t)enc->context->sample_rate;
+	if (enc->draining && enc->encoder) {
+		struct AVSHA *sha = av_sha_alloc();
+		if (sha) {
+			uint8_t hash[32];
+			char hex[65];
+			av_sha_init(sha, 256);
+			av_sha_update(sha, packet->data, packet->size);
+			av_sha_final(sha, hash);
+			av_free(sha);
+			for (size_t i = 0; i < sizeof(hash); ++i) {
+				hex[2 * i] = "0123456789abcdef"[hash[i] >> 4];
+				hex[2 * i + 1] = "0123456789abcdef"[hash[i] & 15];
+			}
+			hex[64] = 0;
+			blog(LOG_INFO, "[VGDrain.unit] encoder=%p pts=%" PRId64 " bytes=%zu sha=%s",
+			     (void *)enc->encoder, packet->pts, packet->size, hex);
+		}
+	}
 	av_packet_unref(&avpacket);
 	return true;
 }
@@ -402,10 +412,44 @@ static bool enc_encode(void *data, struct encoder_frame *frame, struct encoder_p
 {
 	struct enc_encoder *enc = data;
 
-	for (size_t i = 0; i < enc->audio_planes; i++)
-		memcpy(enc->samples[i], frame->data[i], enc->frame_size_bytes);
+	if (!frame) {
+		if (enc->context->codec_id != AV_CODEC_ID_AAC)
+			return false;
+		if (!enc->draining)
+			VGDX("flush", enc->encoder, enc->total_samples, 0, 0, 0, 0, 0, 0, 0);
+		const int ret = enc->draining ? 0 : avcodec_send_frame(enc->context, NULL);
+		if (!enc->draining)
+			VGDX("flushAck", enc->encoder, ret, 0, 0, 0, 0, 0, 0, 0);
+		enc->draining = true;
+		return receive_packet(enc, packet, received_packet, ret);
+	}
 
-	return do_encode(enc, packet, received_packet);
+	const bool tail = enc->context->codec_id == AV_CODEC_ID_AAC && frame->frames &&
+			  frame->frames < (uint32_t)enc->frame_size;
+	const int samples = tail ? (int)frame->frames : enc->frame_size;
+	const int channels = enc->context->ch_layout.nb_channels;
+	enc->aframe->nb_samples = samples;
+	enc->aframe->pts =
+		av_rescale_q(enc->total_samples, (AVRational){1, enc->context->sample_rate}, enc->context->time_base);
+	enc->aframe->ch_layout = enc->context->ch_layout;
+	int ret = avcodec_fill_audio_frame(enc->aframe, channels, enc->context->sample_fmt, enc->samples[0],
+					   enc->frame_size_bytes * channels, 1);
+	if (ret < 0)
+		return false;
+	for (size_t i = 0; i < enc->audio_planes; i++) {
+		/* A short planar frame has a different second-plane offset. */
+		if (tail)
+			memcpy(enc->aframe->extended_data[i], frame->data[i], samples * enc->audio_size);
+		else
+			memcpy(enc->samples[i], frame->data[i], enc->frame_size_bytes);
+	}
+	enc->total_samples += samples;
+	ret = avcodec_send_frame(enc->context, enc->aframe);
+	if (enc->context->codec_id == AV_CODEC_ID_AAC && channels == 2 && enc->audio_planes == 2 && enc->audio_size == sizeof(float))
+		VGDX("sent", enc->encoder, enc->total_samples, samples, ret,
+		     vgdx_sample(enc->aframe->extended_data[0], enc->aframe->extended_data[1], (size_t)samples),
+		     vgdx_sample(enc->aframe->extended_data[0], enc->aframe->extended_data[1], samples > 1 ? (size_t)samples - 1 : 0), 0, 0, 0);
+	return receive_packet(enc, packet, received_packet, ret);
 }
 
 static void enc_defaults(obs_data_t *settings)

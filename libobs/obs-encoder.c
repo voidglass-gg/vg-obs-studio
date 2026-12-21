@@ -17,7 +17,15 @@
 
 #include "obs.h"
 #include "obs-internal.h"
+
+#define VGDX_STREAM L"encoder"
+#define VGDX_CAPACITY 65536
+#include "obs-vg-trace.h"
+
 #include "obs-temporal-history.h"
+#include "obs-audio-cut.h"
+#include "obs-pcm-edge.h"
+#include "obs-vg-pump.h"
 #include "obs-video-resume.h"
 #include "util/util_uint64.h"
 #include <limits.h>
@@ -440,6 +448,7 @@ static void add_connection(struct obs_encoder *encoder)
 	if (encoder->info.type == OBS_ENCODER_AUDIO) {
 		struct audio_convert_info audio_info = {0};
 		get_audio_info(encoder, &audio_info);
+		vg_pcm_open(encoder, &audio_info);
 
 		audio_output_connect(encoder->media, encoder->mixer_idx, &audio_info, receive_audio, encoder);
 	} else {
@@ -475,6 +484,7 @@ static void remove_connection(struct obs_encoder *encoder, bool shutdown)
 {
 	if (encoder->info.type == OBS_ENCODER_AUDIO) {
 		audio_output_disconnect(encoder->media, encoder->mixer_idx, receive_audio, encoder);
+		vg_pcm_close(encoder);
 	} else {
 		if (gpu_encode_available(encoder)) {
 			stop_gpu_encode(encoder);
@@ -530,6 +540,7 @@ void obs_encoder_destroy(obs_encoder_t *encoder)
 
 		free_audio_buffers(encoder);
 		release_pcm_provenance_pool(encoder->pcm_provenance);
+		free(encoder->pcm_probe);
 		free(encoder->pause.temporal);
 
 		if (encoder->context.data)
@@ -1962,28 +1973,70 @@ fail:
 	return success;
 }
 
-static bool send_audio_data(struct obs_encoder *encoder)
+static bool send_audio_frames(struct obs_encoder *encoder, size_t frames)
 {
 	struct encoder_frame enc_frame;
+	const size_t bytes = frames * encoder->blocksize;
 
 	memset(&enc_frame, 0, sizeof(struct encoder_frame));
 
 	for (size_t i = 0; i < encoder->planes; i++) {
-		deque_pop_front(&encoder->audio_input_buffer[i], encoder->audio_output_buffer[i],
-				encoder->framesize_bytes);
+		deque_pop_front(&encoder->audio_input_buffer[i], encoder->audio_output_buffer[i], bytes);
 
 		enc_frame.data[i] = encoder->audio_output_buffer[i];
-		enc_frame.linesize[i] = (uint32_t)encoder->framesize_bytes;
+		enc_frame.linesize[i] = (uint32_t)bytes;
 	}
 
-	enc_frame.frames = (uint32_t)encoder->framesize;
+	enc_frame.frames = (uint32_t)frames;
 	enc_frame.pts = encoder->cur_pts;
+	if (encoder->planes == 2 && encoder->blocksize == sizeof(float))
+		VGDX("submit", encoder, encoder->mixer_idx, enc_frame.pts, frames,
+		     vgdx_sample(enc_frame.data[0], enc_frame.data[1], frames),
+		     vgdx_sample(enc_frame.data[0], enc_frame.data[1], frames ? frames - 1 : 0), 0, 0, 0);
 
+	if (encoder->pcm_probe)
+		vg_pcm_block(encoder, &encoder->pcm_probe->aac, enc_frame.data, enc_frame.frames, 0, enc_frame.pts);
 	if (!do_encode(encoder, &enc_frame, NULL))
 		return false;
 
-	encoder->cur_pts += encoder->framesize;
+	encoder->cur_pts += frames;
 	return true;
+}
+
+bool vg_encoder_eof(audio_output_callback_t callback, void *param)
+{
+	if (callback != receive_audio)
+		return true;
+	struct obs_encoder *enc = param;
+	if (strcmp(enc->info.id, "ffmpeg_aac") || enc->planes != 2 || enc->framesize != 1024 ||
+	    enc->blocksize != sizeof(float) || !enc->context.data || !enc->start_ts)
+		return false;
+	const size_t bytes = enc->audio_input_buffer[0].size;
+	if (bytes >= enc->framesize_bytes || bytes % sizeof(float) || enc->audio_input_buffer[1].size != bytes)
+		return false;
+	const size_t tail = bytes / sizeof(float);
+	if (tail && !send_audio_frames(enc, tail))
+		return false;
+
+	/* Only the paired laboratory ffmpeg_aac implements this private EOF.
+	 * No request to encode made-up PCM. One NULL submission, then receive
+	 * until AVERROR_EOF. Fail closed if the codec never acknowledges it. */
+	for (unsigned i = 0; i < 8; ++i) {
+		struct encoder_packet pkt = {.encoder = enc};
+		bool received = false;
+		bool ok = enc->info.encode(enc->context.data, NULL, &pkt, &received);
+		send_off_encoder_packet(enc, ok, received, &pkt);
+		VGDX("flushed", enc, ok, received, i, enc->cur_pts, tail, 0, 0, 0);
+		if (!ok)
+			return false;
+		if (!received) {
+			blog(LOG_INFO, "[VGDrain.aac] epoch=%ld track=%zu encoder=%p useful=%" PRId64
+			     " partial=%zu flushed=%u eof=1", os_atomic_load_long(&obs->audio.drain.epoch),
+			     enc->mixer_idx, (void *)enc, enc->cur_pts, tail, i);
+			return true;
+		}
+	}
+	return false;
 }
 
 static void pause_audio(struct pause_data *pause, struct audio_data *data, size_t sample_rate)
@@ -2077,33 +2130,53 @@ static void receive_audio(void *param, size_t mix_idx, struct audio_data *in)
 
 	struct obs_encoder *encoder = param;
 	struct audio_data audio = *in;
+	if (encoder->planes == 2 && encoder->blocksize == sizeof(float))
+		VGDX("pcm", encoder, mix_idx, in->timestamp, in->frames, encoder->cur_pts,
+		     vgdx_sample(in->data[0], in->data[1], in->frames),
+		     vgdx_sample(in->data[0], in->data[1], in->frames ? in->frames - 1 : 0), 0, 0);
+	if (encoder->pcm_probe)
+		vg_pcm_block(encoder, &encoder->pcm_probe->mix, in->data, in->frames, in->timestamp, -1);
 	struct obs_pcm_provenance_pool *provenance =
 		os_atomic_load_bool(&encoder->pcm_provenance_enabled) ? encoder->pcm_provenance : NULL;
-	struct obs_pcm_pause_gate gate = {0};
-
 	if (!encoder->first_received) {
 		encoder->first_raw_ts = audio.timestamp;
 		encoder->first_received = true;
 		clear_audio(encoder);
 	}
 
-	const bool ignore = audio_pause_check_observed(&encoder->pause, &audio, encoder->samplerate,
-						      provenance ? &gate : NULL);
-	if (provenance) {
-		provenance->raw_block++;
-		/* A cut at the end of a block can retain zero samples. Keep
-		 * the actual gate until the next observation is retained. */
-		if (gate.resume_ns)
-			provenance->pending_resume = gate;
+	struct pause_data *p = &encoder->pause;
+	pthread_mutex_lock(&p->mutex);
+	const uint64_t sequence = p->temporal ? p->temporal->sequence : 0;
+	struct obs_audio_cut cut = obs_cut_encoder_audio(&audio, encoder->samplerate, encoder->blocksize,
+							&p->ts_start, &p->ts_end, p->ts_offset, p->temporal);
+	if (p->temporal && p->temporal->sequence != sequence) {
+		const uint64_t next = p->temporal->sequence;
+		os_atomic_set_long(&p->temporal_published, next <= LONG_MAX ? (long)next : -1);
 	}
-	if (ignore)
-		goto end;
+	pthread_mutex_unlock(&p->mutex);
+	if (cut.missed_resume)
+		blog(LOG_WARNING, "Encoder PCM input skipped a resume gate; discontinuity observed");
 
-	if (!buffer_audio(encoder, &audio, in, provenance, gate))
+	if (provenance)
+		provenance->raw_block++;
+	bool ready = false;
+	struct obs_pcm_pause_gate gate = {.pause_ns = cut.pause_ns};
+	if (audio.frames)
+		ready = buffer_audio(encoder, &audio, in, provenance, gate);
+	if (cut.resume_ns) {
+		gate.resume_ns = cut.resume_ns;
+		/* Keep the gate until the next retained observation if the
+		 * resume consumed the very last sample of this block. */
+		if (provenance)
+			provenance->pending_resume = gate;
+		if (cut.tail.frames)
+			ready = buffer_audio(encoder, &cut.tail, in, provenance, gate);
+	}
+	if (!ready)
 		goto end;
 
 	while (encoder->audio_input_buffer[0].size >= encoder->framesize_bytes) {
-		if (!send_audio_data(encoder)) {
+		if (!send_audio_frames(encoder, encoder->framesize)) {
 			break;
 		}
 	}

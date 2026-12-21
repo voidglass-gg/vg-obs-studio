@@ -31,6 +31,10 @@
 #include "obs.h"
 #include "obs-internal.h"
 
+#define VGDX_STREAM L"source"
+#define VGDX_CAPACITY 65536
+#include "obs-vg-trace.h"
+
 #define get_weak(source) ((obs_weak_source_t *)source->context.control)
 
 static bool filter_compatible(obs_source_t *source, obs_source_t *filter);
@@ -433,11 +437,26 @@ void obs_source_audio_output_capture_device_changed(obs_source_t *src, const cha
 	}
 }
 
+static void process_audio_end(void *data, calldata_t *params)
+{
+	obs_source_t *source = data;
+	UNUSED_PARAMETER(params);
+	pthread_mutex_lock(&source->audio_buf_mutex);
+	vg_process_tail_seal(&source->process_tail, source->audio_ts, source->audio_input_buf[0].size);
+	if (source->vg_epoch || (source->process_tail.enabled && audio_output_get_sample_rate(obs->audio.audio) == 48000 &&
+				 audio_output_get_channels(obs->audio.audio) == 2))
+		source->vg_restart = true;
+	if (source->pcm_races)
+		vg_pcm_race_exit(source->pcm_races);
+	pthread_mutex_unlock(&source->audio_buf_mutex);
+}
+
 static obs_source_t *obs_source_create_internal(const char *id, const char *name, const char *uuid,
 						obs_data_t *settings, obs_data_t *hotkey_data, bool private,
 						uint32_t last_obs_ver, obs_canvas_t *canvas)
 {
 	struct obs_source *source = bzalloc(sizeof(struct obs_source));
+	source->vg_epoch = os_atomic_load_long(&obs->audio.drain.epoch);
 
 	const struct obs_source_info *info = get_source_info(id);
 	if (!info) {
@@ -474,8 +493,21 @@ static obs_source_t *obs_source_create_internal(const char *id, const char *name
 		}
 	}
 
+	if (obs_data_get_bool(source->context.settings, "voidglass_observe_pcm"))
+		source->pcm_discards = calloc(1, sizeof(*source->pcm_discards));
+
 	if (!obs_source_init(source))
 		goto fail;
+
+	if (strcmp(id, "wasapi_process_output_capture") == 0 &&
+	    obs_data_get_bool(source->context.settings, "voidglass_process_identity")) {
+		source->process_tail.enabled = true;
+		if (obs->audio.vg_probe && name && strcmp(name, "game-audio") == 0)
+			source->vg_probe_after = os_gettime_ns() + 5000000000ULL;
+		if (source->pcm_discards)
+			source->pcm_races = calloc(1, sizeof(*source->pcm_races));
+		proc_handler_add(source->context.procs, "void voidglass_process_audio_end()", process_audio_end, source);
+	}
 
 	/* Scenes need canvases, fall back to using default canvas if none provided here. */
 	if (requires_canvas(source) && !canvas) {
@@ -778,6 +810,68 @@ static void obs_source_destroy_defer(struct obs_source *source)
 	}
 
 	blog(LOG_DEBUG, "%ssource '%s' destroyed", source->context.private ? "private " : "", source->context.name);
+
+	if (source->vg_epoch && (source->info.output_flags & OBS_SOURCE_AUDIO) && !source->info.audio_render)
+		blog(LOG_INFO, "[VGDrain.source] epoch=%ld source=\"%s\" terminal=%" PRIu64 " missing=%" PRIu64
+		     " refused=%" PRIu64 " expired=%" PRIu64 " postCut=%" PRIu64,
+		     source->vg_epoch, source->context.name, source->vg_terminal, source->vg_missing,
+		     source->vg_rejected, source->vg_expired, source->vg_late);
+
+	if (source->pcm_discards) {
+		const struct vg_pcm_discards *d = source->pcm_discards;
+		blog(LOG_INFO, "[VGPCM.source] source=\"%s\" discards=%zu", source->context.name, d->count);
+		for (i = 0; i < d->count && i < VG_PCM_MAX_DISCARDS; i++) {
+			const struct vg_pcm_discard *v = &d->items[i];
+			blog(LOG_INFO,
+			     "[VGPCM.discard] source=\"%s\" index=%zu pendingNs=%" PRIu64 " clearedNs=%" PRIu64
+			     " frames=%zu nonzero=%zu lastNonzero=%zu valid=%d",
+			     source->context.name, i, v->pending_ns, v->cleared_ns, v->frames, v->nonzero,
+			     v->last_nonzero, (int)v->valid);
+		}
+		for (i = 0; i < d->tail_count && i < VG_PCM_MAX_DISCARDS; i++) {
+			const struct vg_pcm_discard *v = &d->tails[i];
+			blog(LOG_INFO,
+			     "[VGPCM.tail] source=\"%s\" index=%zu firstNs=%" PRIu64 " consumedNs=%" PRIu64
+			     " frames=%zu nonzero=%zu lastNonzero=%zu valid=%d",
+			     source->context.name, i, v->pending_ns, v->cleared_ns, v->frames, v->nonzero,
+			     v->last_nonzero, (int)v->valid);
+		}
+		free(source->pcm_discards);
+	}
+
+	if (source->pcm_races) {
+		const struct vg_pcm_races *p = source->pcm_races;
+		blog(LOG_INFO, "[VGPCM.races] source=\"%s\" count=%zu capacity=%u", source->context.name, p->count,
+		     (unsigned)VG_PCM_RACE_LIMIT);
+		for (i = 0; i < p->count && i < VG_PCM_RACE_LIMIT; i++) {
+			const struct vg_pcm_race *r = &p->items[i];
+			blog(LOG_INFO,
+			     "[VGPCM.race] source=\"%s\" index=%zu tickNs=%" PRIu64 " endNs=%" PRIu64
+			     " readNs=%" PRIu64 " sourceNs=%" PRIu64 " wanted=%zu available=%zu arrivals=%zu"
+			     " submitted=%zu arrivalNs=%" PRIu64 " suppliedNs=%" PRIu64 " placedNs=%" PRIu64
+			     " retireNs=%" PRIu64 " actualTickNs=%" PRIu64 " actualEndNs=%" PRIu64
+			     " atRetireNs=%" PRIu64 " queued=%zu nonzero=%zu remaining=%zu afterNs=%" PRIu64
+			     " pending=%d buffering=%d changed=%d exitSeen=%d nextArrivalNs=%" PRIu64
+			     " nextSuppliedNs=%" PRIu64 " nextPlacedNs=%" PRIu64,
+			     source->context.name, i, r->tick_ns, r->tick_end_ns, r->read_ns, r->source_ns, r->wanted,
+			     r->available, r->arrivals, r->submitted, r->first_arrival_ns, r->first_supplied_ns,
+			     r->first_placed_ns, r->retire_ns, r->actual_tick_ns, r->actual_end_ns, r->at_retire_ns,
+			     r->queued, r->nonzero, r->remaining, r->after_ns, (int)r->pending, (int)r->buffering,
+			     (int)r->changed, (int)r->exit_seen, r->next_arrival_ns, r->next_supplied_ns, r->next_placed_ns);
+		}
+		const struct vg_reserve_observation *o = &p->reserve;
+		if (o->start_ns)
+			blog(LOG_INFO,
+			     "[VGReserve.edge] source=\"%s\" held=%d tickNs=%" PRIu64 " inspectNs=%" PRIu64
+			     " wanted=%d available=%zu packets=%zu added=%zu arrivalNs=%" PRIu64 " suppliedNs=%" PRIu64
+			     " placedNs=%" PRIu64 " readNs=%" PRIu64 " read=%zu real=%zu zeros=%zu skipped=%zu"
+			     " retireNs=%" PRIu64 " before=%zu after=%zu pending=%d buffering=%d changed=%d sealed=%d",
+			     source->context.name, (int)o->held, o->start_ns, o->inspect_ns, (int)AUDIO_OUTPUT_FRAMES,
+			     o->available, o->packets, o->added, o->arrival_ns, o->supplied_ns, o->placed_ns, o->read_ns,
+			     o->read, o->real, o->scratch_zeros, o->skipped, o->retired_ns, o->before, o->after,
+			     (int)o->pending, (int)o->buffering, (int)o->changed, (int)o->sealed);
+		free(source->pcm_races);
+	}
 
 	audio_monitor_destroy(source->monitor);
 
@@ -1465,6 +1559,7 @@ static void reset_audio_data(obs_source_t *source, uint64_t os_time)
 	}
 
 	source->last_audio_input_buf_size = 0;
+	vg_process_tail_clear(&source->process_tail);
 	source->audio_ts = os_time;
 	source->next_audio_sys_ts_min = os_time;
 }
@@ -1569,6 +1664,22 @@ static inline bool source_muted(obs_source_t *source, uint64_t os_time)
 	       (source->push_to_talk_enabled && !push_to_talk_active);
 }
 
+/* A continuous append is placed by the queue, not by the incoming
+ * packet's sub-sample phase. Keep the straddling rank when the queue
+ * needs it. vg_grid_prefix still limits emission on the absolute clock.
+ * Never bridge a gap or move an expired suffix into a new window. */
+static inline uint32_t vg_append_prefix(uint64_t head, size_t queued, uint64_t timestamp, uint64_t cut,
+					uint32_t keep, uint32_t frames)
+{
+	if (!head || keep >= frames)
+		return keep;
+	const uint64_t first = head + queued * 1000000000ULL / 48000;
+	if (first >= timestamp || timestamp - first > 1000000000ULL / 48000)
+		return keep;
+	const uint64_t next = head + (queued + keep) * 1000000000ULL / 48000;
+	return keep + (next < cut);
+}
+
 static void source_output_audio_data(obs_source_t *source, const struct audio_data *data)
 {
 	size_t sample_rate = audio_output_get_sample_rate(obs->audio.audio);
@@ -1578,6 +1689,31 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 	int64_t sync_offset;
 	bool using_direct_ts = false;
 	bool push_back = false;
+	uint32_t process_gap = 0;
+	const bool process = source->process_tail.enabled && sample_rate == 48000 &&
+			     audio_output_get_channels(obs->audio.audio) == 2;
+
+	if (source->vg_epoch || process) {
+		pthread_mutex_lock(&source->audio_buf_mutex);
+		if (source->vg_restart) {
+			/* Never let a successor unseal or complete its predecessor.
+			 * A colliding packet is explicitly lost. The first accepted
+			 * packet must establish its own timestamp, without smoothing. */
+			if (source->audio_input_buf[0].size) {
+				VGDX("collision", source, data->timestamp, data->frames, 0, 0, 0, 0, 0, 0);
+				source->vg_rejected += data->frames;
+				pthread_mutex_unlock(&source->audio_buf_mutex);
+				return;
+			}
+			source->vg_restart = false;
+			source->vg_skip = source->vg_frozen = 0;
+			source->vg_due = 0;
+			source->timing_set = false;
+			source->next_audio_ts_min = source->next_audio_sys_ts_min = 0;
+			source->audio_ts = 0;
+		}
+		pthread_mutex_unlock(&source->audio_buf_mutex);
+	}
 
 	/* detects 'directly' set timestamps as long as they're within
 	 * a certain threshold */
@@ -1593,14 +1729,21 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 	} else if (source->next_audio_ts_min != 0) {
 		diff = uint64_diff(source->next_audio_ts_min, in.timestamp);
 
-		/* smooth audio if within threshold */
+		/* Process loopback can advance its QPC clock when the owner
+		 * reopens a render stream without changing PID. Smoothing a
+		 * real gap dates every following packet too early. Keep the
+		 * direct date for placement, including the second append test. */
+		if (process && using_direct_ts && in.timestamp > source->next_audio_ts_min &&
+		    diff < TS_SMOOTHING_THRESHOLD)
+			process_gap = (uint32_t)conv_time_to_frames(sample_rate, diff);
+
 		if (diff > MAX_TS_VAR && !using_direct_ts)
 			handle_ts_jump(source, source->next_audio_ts_min, in.timestamp, diff, os_time);
-		else if (diff < TS_SMOOTHING_THRESHOLD) {
+		else if (diff < TS_SMOOTHING_THRESHOLD && !process_gap) {
 			if (source->async_unbuffered && source->async_decoupled)
 				source->timing_adjust = os_time - in.timestamp;
 			in.timestamp = source->next_audio_ts_min;
-		} else {
+		} else if (!process_gap) {
 			blog(LOG_DEBUG,
 			     "Audio timestamp for '%s' exceeded TS_SMOOTHING_THRESHOLD, diff=%" PRIu64
 			     " ns, expected %" PRIu64 ", input %" PRIu64,
@@ -1614,13 +1757,29 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 
 	pthread_mutex_lock(&source->audio_buf_mutex);
 
+	if (source->vg_epoch) {
+		struct vg_drain *d = &obs->audio.drain;
+		const long phase = os_atomic_load_long(&d->phase);
+		if (source->vg_epoch != os_atomic_load_long(&d->epoch) || phase == VG_IDLE || phase >= VG_RENDER ||
+		    (phase >= VG_CLOSING && os_gettime_ns() >= d->cut + VG_DRAIN_NS)) {
+			VGDX("refuse", source, data->timestamp, in.timestamp, in.frames, phase,
+			     source->audio_ts, source->audio_input_buf[0].size / sizeof(float), 0, 0);
+			if (phase >= VG_CLOSING && in.timestamp >= d->cut)
+				source->vg_late += in.frames;
+			else
+				source->vg_rejected += in.frames;
+			pthread_mutex_unlock(&source->audio_buf_mutex);
+			return;
+		}
+	}
+	vg_process_tail_input(&source->process_tail);
 	if (source->next_audio_sys_ts_min == in.timestamp) {
 		push_back = true;
 
 	} else if (source->next_audio_sys_ts_min) {
 		diff = uint64_diff(source->next_audio_sys_ts_min, in.timestamp);
 
-		if (diff < TS_SMOOTHING_THRESHOLD) {
+		if (diff < TS_SMOOTHING_THRESHOLD && !process_gap) {
 			push_back = true;
 
 		} else if (diff > MAX_TS_VAR) {
@@ -1648,10 +1807,66 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 	}
 
 	if (source->monitoring_type != OBS_MONITORING_TYPE_MONITOR_ONLY) {
+		if (source->vg_epoch && source->vg_due && !source->vg_frozen && os_gettime_ns() >= source->vg_due &&
+		    source->audio_input_buf[0].size < AUDIO_OUTPUT_FRAMES * sizeof(float)) {
+			/* Freeze the valid prefix at expiry. Keep later real ranks
+			 * at their original offsets even for a straddling packet. */
+			source->vg_frozen = (uint32_t)(source->audio_input_buf[0].size / sizeof(float));
+		}
+		if ((source->vg_epoch || process) && source->vg_skip) {
+			/* The prior short prefix has already been consumed at its
+			 * true time. Do not shift a late suffix into the next window. */
+			/* A forward gap can cover all or part of an already
+			 * retired interval. Never replay the overlapping suffix. */
+			if (process_gap && process_gap < source->vg_skip) {
+				source->vg_skip -= process_gap;
+				push_back = true;
+			} else if (!push_back) {
+				source->vg_skip = 0;
+			}
+			const uint32_t skip = source->vg_skip < in.frames ? source->vg_skip : in.frames;
+			source->vg_skip -= skip;
+			source->vg_expired += skip;
+			in.frames -= skip;
+			in.timestamp += conv_frames_to_time(sample_rate, skip);
+			for (size_t i = 0; i < 2; i++)
+				in.data[i] += skip * sizeof(float);
+		}
+		if (source->vg_epoch && os_atomic_load_long(&obs->audio.drain.phase) >= VG_CLOSING) {
+			const uint64_t cut = obs->audio.drain.cut;
+			if (in.timestamp >= cut || cut - in.timestamp < conv_frames_to_time(sample_rate, in.frames)) {
+				uint32_t keep = in.timestamp >= cut ? 0 :
+					(uint32_t)(((cut - in.timestamp) * sample_rate + 999999999) / 1000000000ULL);
+				if (push_back && source->process_tail.enabled && sample_rate == 48000 &&
+				    !source->vg_frozen && !source->vg_expired && !source->vg_missing) {
+					const size_t queued = source->audio_input_buf[0].size / sizeof(float);
+					keep = vg_append_prefix(source->audio_ts, queued, in.timestamp, cut, keep,
+								in.frames);
+				}
+				VGDX("trim", source, data->timestamp, in.timestamp, in.frames, keep,
+				     source->audio_ts, source->audio_input_buf[0].size / sizeof(float),
+				     vgdx_sample(in.data[0], in.data[1], keep),
+				     keep < in.frames ? vgdx_sample(in.data[0], in.data[1], (size_t)keep + 1) : 0);
+				source->vg_late += in.frames - keep;
+				in.frames = keep;
+			}
+		}
+		if ((source->vg_epoch || process) && !in.frames) {
+			pthread_mutex_unlock(&source->audio_buf_mutex);
+			return;
+		}
 		if (push_back && source->audio_ts)
 			source_output_audio_push_back(source, &in);
 		else
 			source_output_audio_place(source, &in);
+
+		VGDX("place", source, data->timestamp, in.timestamp, in.frames, push_back,
+		     source->audio_ts, source->audio_input_buf[0].size / sizeof(float),
+		     vgdx_sample(in.data[0], in.data[1], in.frames), source->vg_expired);
+		if (source->pcm_races && (source->pcm_races->active || source->pcm_races->awaiting ||
+					   (source->pcm_races->reserve.start_ns && !source->pcm_races->reserve.read_ns)))
+			vg_pcm_race_arrival(source->pcm_races, source->audio_input_buf, source->audio_ts, data->timestamp,
+					    in.timestamp, in.frames, push_back);
 	}
 
 	pthread_mutex_unlock(&source->audio_buf_mutex);
@@ -4037,6 +4252,24 @@ void obs_source_output_audio(obs_source_t *source, const struct obs_source_audio
 	if (!obs_ptr_valid(audio_in, "obs_source_output_audio"))
 		return;
 
+	/* Optional controlled transit on the real application producer. No
+	 * lock held during the delay, no sample or timestamp modification. */
+	if (source->vg_probe_after && !source->vg_injected && os_gettime_ns() >= source->vg_probe_after) {
+		pthread_mutex_lock(&source->audio_buf_mutex);
+		const uint64_t due = source->audio_ts + VG_DRAIN_NS;
+		const size_t have = source->audio_input_buf[0].size / sizeof(float);
+		const uint64_t now = os_gettime_ns();
+		const bool inject = have && have < 1024 && have + audio_in->frames >= 1024 &&
+				    due > now && due - now < 15000000 && !source->audio_pending;
+		pthread_mutex_unlock(&source->audio_buf_mutex);
+		if (inject) {
+			source->vg_injected = true;
+			os_sleepto_ns(due + 6000000);
+			blog(LOG_INFO, "[VGDrain.transit] dueNs=%" PRIu64 " returnedNs=%" PRIu64 " prefix=%zu",
+			     due, os_gettime_ns(), have);
+		}
+	}
+
 	/* sets unused data pointers to NULL automatically because apparently
 	 * some filter plugins aren't checking the actual channel count, and
 	 * instead are checking to see whether the pointer is non-zero. */
@@ -5403,20 +5636,105 @@ static void audio_submix(obs_source_t *source, size_t channels, size_t sample_ra
 }
 
 static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixers, size_t channels, size_t sample_rate,
-					     size_t size)
+					     size_t size, uint64_t mix_start, uint64_t mix_end)
 {
 	bool audio_submix = !!(source->info.output_flags & OBS_SOURCE_SUBMIX);
 
 	pthread_mutex_lock(&source->audio_buf_mutex);
 
-	if (source->audio_input_buf[0].size < size) {
+	struct vg_drain *d = &obs->audio.drain;
+	if (source->vg_epoch && source->vg_epoch != os_atomic_load_long(&d->epoch)) {
 		source->audio_pending = true;
 		pthread_mutex_unlock(&source->audio_buf_mutex);
 		return;
 	}
+	const bool process = source->process_tail.enabled && channels == 2 && sample_rate == 48000;
+	const uint32_t frozen = source->vg_frozen;
+	if (!process || d->rendering)
+		source->vg_frozen = 0;
+	source->vg_due = 0;
+	if (source->vg_epoch && (source->audio_mixers & mixers) && source->audio_ts >= mix_start &&
+	    source->audio_ts < mix_end && !source->process_tail.advanced) {
+		const size_t have = source->audio_input_buf[0].size / sizeof(float);
+		const size_t offset = get_buf_placement(obs->audio.audio, source->audio_ts - mix_start);
+		const uint32_t frames = d->rendering ? d->frames : AUDIO_OUTPUT_FRAMES;
+		const uint32_t need = offset < frames ? frames - (uint32_t)offset : 0;
+		const bool expired = source->process_tail.enabled && obs->audio.vg_reserve.held_ns &&
+				     !source->process_tail.sealed && !offset && have < need;
+		if (d->rendering || expired) {
+			VGDX("read", source, mix_start, source->audio_ts, frames, offset, need, have, frozen, d->rendering);
+			if (d->rendering)
+				source->vg_terminal += have < need ? have : need;
+			if (have < need && (!process || (d->rendering && !source->vg_restart))) {
+				source->vg_missing += need - have;
+				if (!d->rendering)
+					source->vg_skip += need - (uint32_t)have;
+			}
+			if (have && have < AUDIO_OUTPUT_FRAMES && (d->rendering || !process))
+				source->process_tail.sealed = true;
+		}
+	}
 
-	for (size_t ch = 0; ch < channels; ch++)
-		deque_peek_front(&source->audio_input_buf[ch], source->audio_output_buf[0][ch], size);
+	struct vg_reserve_observation *o = source->pcm_races ? &source->pcm_races->reserve : NULL;
+	if (o && o->start_ns && !o->read_ns) {
+		o->read_ns = os_gettime_ns();
+		o->read = source->audio_input_buf[0].size / sizeof(float);
+		o->sealed |= source->process_tail.sealed;
+		o->changed |= o->start_ns != mix_start || source->audio_ts != mix_start ||
+			      source->audio_input_buf[0].size != source->audio_input_buf[1].size ||
+			      o->read != o->available + o->added;
+	}
+	if (source->audio_input_buf[0].size < size) {
+		/* The reserve, if granted, ran before rendering. For a live
+		 * short read use the same scratch-only zero fill as a sealed
+		 * tail, without declaring an end of generation. */
+		struct vg_process_tail preview = source->process_tail;
+		if (process && (source->audio_mixers & mixers) && !d->rendering)
+			preview.sealed = true;
+		if (!vg_process_tail_peek(&preview, source->audio_input_buf, source->audio_output_buf[0], size,
+					  channels, sample_rate, source->audio_ts, mix_start, mix_end)) {
+			if (o && o->start_ns == mix_start && o->read_ns)
+				o->skipped = size / sizeof(float);
+			if (source->pcm_races && (source->audio_mixers & mixers) && !source->process_tail.sealed &&
+			    !source->process_tail.advanced)
+				vg_pcm_race_arm(source->pcm_races, source->audio_input_buf, channels, sample_rate,
+						source->audio_ts, mix_start, mix_end, source->audio_pending);
+			source->audio_pending = true;
+			pthread_mutex_unlock(&source->audio_buf_mutex);
+			return;
+		}
+		source->process_tail.rendered = preview.rendered;
+		source->process_tail.rendered_ns = preview.rendered_ns;
+	} else {
+		for (size_t ch = 0; ch < channels; ch++)
+			deque_peek_front(&source->audio_input_buf[ch], source->audio_output_buf[0][ch], size);
+	}
+
+	if (frozen && frozen < AUDIO_OUTPUT_FRAMES) {
+		const size_t have = source->audio_input_buf[0].size / sizeof(float);
+		const size_t last = have < AUDIO_OUTPUT_FRAMES ? have : AUDIO_OUTPUT_FRAMES;
+		if (last > frozen) {
+			if (!process || d->rendering) {
+				source->vg_missing += last - frozen;
+				source->vg_expired += last - frozen;
+			}
+			if (d->rendering)
+				source->vg_terminal -= last - frozen;
+			for (size_t ch = 0; ch < channels; ch++)
+				memset(source->audio_output_buf[0][ch] + frozen, 0, (last - frozen) * sizeof(float));
+		}
+	}
+
+	if (d->rendering && d->frames <= AUDIO_OUTPUT_FRAMES && channels == 2)
+		VGDX("peek", source, mix_start, d->frames, source->process_tail.rendered / sizeof(float),
+		     source->audio_mixers, vgdx_sample(source->audio_output_buf[0][0], source->audio_output_buf[0][1], d->frames),
+		     vgdx_sample(source->audio_output_buf[0][0], source->audio_output_buf[0][1], d->frames ? d->frames - 1 : 0),
+		     source->vg_missing, source->vg_terminal);
+
+	if (o && o->start_ns == mix_start && o->read_ns) {
+		o->real = (source->process_tail.rendered ? source->process_tail.rendered : size) / sizeof(float);
+		o->scratch_zeros = size / sizeof(float) - o->real;
+	}
 
 	pthread_mutex_unlock(&source->audio_buf_mutex);
 
@@ -5452,8 +5770,10 @@ static inline void process_audio_source_tick(obs_source_t *source, uint32_t mixe
 	source->audio_pending = false;
 }
 
-void obs_source_audio_render(obs_source_t *source, uint32_t mixers, size_t channels, size_t sample_rate, size_t size)
+void obs_source_audio_render(obs_source_t *source, uint32_t mixers, size_t channels, size_t sample_rate, size_t size,
+			     uint64_t mix_start, uint64_t mix_end)
 {
+	source->process_tail.rendered = 0;
 	if (!source->audio_output_buf[0][0]) {
 		source->audio_pending = true;
 		return;
@@ -5477,7 +5797,7 @@ void obs_source_audio_render(obs_source_t *source, uint32_t mixers, size_t chann
 		return;
 	}
 
-	process_audio_source_tick(source, mixers, channels, sample_rate, size);
+	process_audio_source_tick(source, mixers, channels, sample_rate, size, mix_start, mix_end);
 }
 
 bool obs_source_audio_pending(const obs_source_t *source)
