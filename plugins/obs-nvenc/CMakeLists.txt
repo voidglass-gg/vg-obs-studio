@@ -52,6 +52,14 @@ target_link_libraries(
 target_compile_definitions(obs-nvenc PRIVATE $<$<BOOL:${ENABLE_NVENC_FFMPEG_IDS}>:REGISTER_FFMPEG_IDS>)
 
 if(OS_WINDOWS)
+  find_package(jansson REQUIRED)
+  target_sources(obs-nvenc PRIVATE nvenc-receipt.cpp nvenc-receipt.h)
+  target_link_libraries(obs-nvenc PRIVATE bcrypt dxgi jansson::jansson)
+  if(MSVC)
+    set_source_files_properties(nvenc-receipt.cpp PROPERTIES COMPILE_OPTIONS /EHsc)
+    # Same static runtime mismatch as win-capture in obs-deps.
+    target_link_options(obs-nvenc PRIVATE /IGNORE:4098)
+  endif()
   configure_file(cmake/windows/obs-module.rc.in obs-nvenc.rc)
   target_sources(obs-nvenc PRIVATE obs-nvenc.rc)
 endif()

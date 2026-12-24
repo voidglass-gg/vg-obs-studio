@@ -4,6 +4,36 @@
 #include <util/darray.h>
 #include <util/dstr.h>
 
+#ifdef _WIN32
+#include "nvenc-receipt.h"
+
+// Inspect the very CUDA context supplied to nvEncOpenEncodeSessionEx, after
+// nvEncInitializeEncoder and surface allocation have both succeeded.
+static bool verify_opened_session(struct nvenc_data *enc, obs_data_t *settings)
+{
+	HMODULE cuda = GetModuleHandleW(L"nvcuda.dll");
+	if (!cuda)
+		return false;
+	tcuCtxGetDevice *get_device = (tcuCtxGetDevice *)GetProcAddress(cuda, "cuCtxGetDevice");
+	tcuDeviceGetLuid *get_luid = (tcuDeviceGetLuid *)GetProcAddress(cuda, "cuDeviceGetLuid");
+	if (!get_device || !get_luid || cu->cuCtxPushCurrent(enc->cu_ctx) != CUDA_SUCCESS)
+		return false;
+
+	CUdevice device;
+	LUID luid;
+	unsigned int mask = 0;
+	bool ok = get_device(&device) == CUDA_SUCCESS && get_luid((char *)&luid, &mask, device) == CUDA_SUCCESS && mask;
+	if (cu->cuCtxPopCurrent(NULL) != CUDA_SUCCESS || !ok)
+		return false;
+	const GUID *guid = &enc->params.encodeGUID;
+	const char *codec = IsEqualGUID(guid, &NV_ENC_CODEC_H264_GUID) ? "h264"
+			    : IsEqualGUID(guid, &NV_ENC_CODEC_HEVC_GUID) ? "hevc"
+			    : IsEqualGUID(guid, &NV_ENC_CODEC_AV1_GUID)  ? "av1"
+									 : NULL;
+	return codec && vg_nvenc_opened(settings, codec, &luid);
+}
+#endif
+
 /* ========================================================================= */
 
 #define EXTRA_BUFFERS 5
@@ -899,6 +929,10 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 #ifdef _WIN32
 	if (texture ? !d3d11_init_textures(enc) : !cuda_init_surfaces(enc))
 		goto fail;
+	if (!texture && !verify_opened_session(enc, settings)) {
+		NV_FAIL("Cannot verify opened NVENC device or codec");
+		goto fail;
+	}
 #else
 	if (!cuda_init_surfaces(enc))
 		goto fail;

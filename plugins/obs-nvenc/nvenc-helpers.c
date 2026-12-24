@@ -6,6 +6,9 @@
 #include <util/config-file.h>
 #include <util/dstr.h>
 #include <util/pipe.h>
+#ifdef _WIN32
+#include "nvenc-receipt.h"
+#endif
 
 static void *nvenc_lib = NULL;
 static pthread_mutex_t init_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -292,11 +295,16 @@ static bool nvenc_check(void)
 #else
 	char *test_exe = os_get_executable_path_ptr("obs-nvenc-test");
 #endif
-	os_process_args_t *args;
+	os_process_args_t *args = NULL;
 	struct dstr caps_str = {0};
 	config_t *config = NULL;
 	bool success = false;
 
+#ifdef _WIN32
+	config = vg_nvenc_lookup(test_exe);
+	if (config)
+		goto consume;
+#endif
 	args = os_process_args_create(test_exe);
 
 	os_process_pipe_t *pp = os_process_pipe_create2(args, "r");
@@ -305,6 +313,9 @@ static bool nvenc_check(void)
 				  "test process I guess");
 		goto fail;
 	}
+#ifdef _WIN32
+	blog(LOG_INFO, "[VGStartup] nvenc_probe helper=obs-nvenc-test");
+#endif
 
 	for (;;) {
 		char data[2048];
@@ -315,7 +326,7 @@ static bool nvenc_check(void)
 		dstr_ncat(&caps_str, data, len);
 	}
 
-	os_process_pipe_destroy(pp);
+	int exit_code = os_process_pipe_destroy(pp);
 
 	if (dstr_is_empty(&caps_str)) {
 		blog(LOG_WARNING, "[NVENC] Seems the NVENC test subprocess crashed. "
@@ -328,17 +339,30 @@ static bool nvenc_check(void)
 		goto fail;
 	}
 
-	success = config_get_bool(config, "general", "nvenc_supported");
-	if (!success) {
+	if (!config_get_bool(config, "general", "nvenc_supported") || exit_code != 0) {
 		const char *error = config_get_string(config, "general", "reason");
 		blog(LOG_WARNING, "[NVENC] Test process failed: %s", error ? error : "unknown");
 		goto fail;
 	}
 
+#ifdef _WIN32
+	if (!vg_nvenc_observed(config)) {
+		blog(LOG_WARNING, "[VGStartup] nvenc_incomplete");
+		goto fail;
+	}
+consume:
+#endif
+	success = true;
 	num_devices = (int)config_get_int(config, "general", "nvenc_devices");
 	read_codec_caps(config, CODEC_H264, "h264");
 	read_codec_caps(config, CODEC_HEVC, "hevc");
 	read_codec_caps(config, CODEC_AV1, "av1");
+#ifdef _WIN32
+	wchar_t codecs[] = {codec_supported[CODEC_H264] ? L'1' : L'0', codec_supported[CODEC_HEVC] ? L'1' : L'0',
+			   codec_supported[CODEC_AV1] ? L'1' : L'0', 0};
+	SetEnvironmentVariableW(L"VG_NVENC_PROBE_CODECS", codecs);
+	SetEnvironmentVariableW(L"VG_NVENC_PROBE_PATH", args ? L"probe" : L"hit");
+#endif
 
 	const char *nvenc_ver = config_get_string(config, "general", "nvenc_ver");
 	const char *cuda_ver = config_get_string(config, "general", "cuda_ver");
@@ -358,7 +382,8 @@ fail:
 
 	bfree(test_exe);
 	dstr_free(&caps_str);
-	os_process_args_destroy(args);
+	if (args)
+		os_process_args_destroy(args);
 
 	return success;
 }
@@ -369,7 +394,15 @@ bool nvenc_supported(void)
 	bool success;
 
 	profile_start(nvenc_check_name);
+#ifdef _WIN32
+	SetEnvironmentVariableW(L"VG_NVENC_PROBE_CODECS", NULL);
+	SetEnvironmentVariableW(L"VG_NVENC_PROBE_PATH", NULL);
+	success = vg_nvenc_inventory() && load_nvenc_lib() && nvenc_check();
+	if (success)
+		SetEnvironmentVariableW(L"VG_NVENC_PROBE_STATUS", L"verified");
+#else
 	success = load_nvenc_lib() && nvenc_check();
+#endif
 	profile_end(nvenc_check_name);
 
 	return success;

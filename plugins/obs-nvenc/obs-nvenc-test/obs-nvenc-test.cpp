@@ -1,3 +1,4 @@
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -100,6 +101,9 @@ typedef unordered_map<string, unordered_map<string, int>> codec_caps_map;
 
 struct device_info {
 	string pci_id;
+#ifdef _WIN32
+	string luid;
+#endif
 	string nvml_uuid;
 	string cuda_uuid;
 	string name;
@@ -310,6 +314,15 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 
 	device_info.pci_id = cudaCtx.GetPCIBusId();
 	device_info.cuda_uuid = cudaCtx.GetUUID();
+#ifdef _WIN32
+	// Session-local binding only. Never persist a CUDA ordinal or LUID.
+	CUdevice current;
+	LUID luid{};
+	unsigned int mask = 0;
+	if (cu->cuDeviceGetLuid && cu->cuCtxGetDevice(&current) == CUDA_SUCCESS &&
+	    cu->cuDeviceGetLuid(reinterpret_cast<char *>(&luid), &mask, current) == CUDA_SUCCESS && mask)
+		device_info.luid = to_string(luid.HighPart) + "." + to_string(luid.LowPart);
+#endif
 
 	nvmlDevice_t dev;
 	if (nvml.getDeviceHandleByPCIBusId(device_info.pci_id.data(), &dev) == NVML_SUCCESS) {
@@ -536,6 +549,9 @@ int check_thread()
 		       idx, info.pci_id.c_str(), info.nvml_uuid.c_str(), info.cuda_uuid.c_str(), info.name.c_str(),
 		       info.architecture, architecture.data(), info.pcie_width, info.pcie_gen, info.encoder_sessions,
 		       info.utilisation, info.sample_period, info.capacity_h264, info.capacity_hevc, info.capacity_av1);
+#ifdef _WIN32
+		printf("luid=%s\n", info.luid.c_str());
+#endif
 
 		for (const auto &[codec, codec_caps] : info.caps) {
 			printf("\n[device.%zu.%s]\n", idx, codec.c_str());
