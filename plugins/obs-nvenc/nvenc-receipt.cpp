@@ -165,7 +165,10 @@ struct Evidence {
 			string s = field(config, "general", name);
 			auto dot = s.find('.');
 			require(dot != string::npos && number(s.substr(0, dot), 99999) > 0, "version");
-			number(s.substr(dot + 1), 99999);
+			// NVML preserves leading zeroes in driver versions such as 576.02.
+			const auto minor = s.substr(dot + 1);
+			require(!minor.empty() && minor.size() <= 5 && minor.find_first_not_of("0123456789") == string::npos,
+				"version");
 			caps += string(name) + "=" + s + "\n";
 		}
 		int index = 0;

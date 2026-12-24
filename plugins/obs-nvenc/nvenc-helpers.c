@@ -397,7 +397,19 @@ bool nvenc_supported(void)
 #ifdef _WIN32
 	SetEnvironmentVariableW(L"VG_NVENC_PROBE_CODECS", NULL);
 	SetEnvironmentVariableW(L"VG_NVENC_PROBE_PATH", NULL);
-	success = vg_nvenc_inventory() && load_nvenc_lib() && nvenc_check();
+	success = vg_nvenc_inventory() && load_nvenc_lib();
+	if (success) {
+		const uint32_t version = get_nvenc_ver();
+		if (version && version < NVCODEC_CONFIGURED_VERSION) {
+			// A measured SDK ceiling rules out all of this producer's codecs.
+			SetEnvironmentVariableW(L"VG_NVENC_PROBE_STATUS", L"unsupported");
+			blog(LOG_INFO, "[VGStartup] nvenc_unsupported reason=driver-api version=%u required=%u",
+			     version, (unsigned)NVCODEC_CONFIGURED_VERSION);
+			success = false;
+		} else {
+			success = version && nvenc_check();
+		}
+	}
 	if (success)
 		SetEnvironmentVariableW(L"VG_NVENC_PROBE_STATUS", L"verified");
 #else
