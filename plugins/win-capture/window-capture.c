@@ -347,8 +347,12 @@ static void *wc_create(obs_data_t *settings, obs_source_t *source)
 
 	update_settings(wc, settings);
 	log_settings(wc, settings);
-	if (wc->method == METHOD_WGC && wc->strict_match)
+	if (wc->method == METHOD_WGC && wc->strict_match) {
+		/* Look for the exact target on the first visible tick. The one-second
+		 * interval still applies after a miss, just as after force_reset. */
+		wc->check_window_timer = WC_CHECK_TIMER;
 		wc->first_lookup = vg_startup_begin();
+	}
 	return wc;
 }
 
@@ -629,6 +633,10 @@ static void wc_tick(void *data, float seconds)
 		wc->check_window_timer += seconds;
 
 		if (wc->check_window_timer < WC_CHECK_TIMER) {
+			if (wc->first_lookup) {
+				vg_startup_end("wgc.timer_blocked", wc->first_lookup, false);
+				wc->first_lookup = 0;
+			}
 			if (wc->capture.valid)
 				dc_capture_free(&wc->capture);
 			return;
