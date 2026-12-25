@@ -1,5 +1,6 @@
 #include "nvenc-internal.h"
 #include "nvenc-helpers.h"
+#include <util/vg-startup.h>
 
 /*
  * NVENC implementation using CUDA context and arrays
@@ -28,7 +29,11 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 	if (gpu == -1)
 		gpu = 0;
 
-	CU_FAILED(cu->cuInit(0))
+	const int64_t init_begin = vg_startup_begin();
+	const CUresult initialized = cu->cuInit(0);
+	vg_startup_end("cuda.cuInit", init_begin, initialized == CUDA_SUCCESS);
+	if (!cuda_error_check(enc, initialized, __FUNCTION__, "cu->cuInit(0)"))
+		return false;
 	CU_FAILED(cu->cuDeviceGetCount(&count))
 	if (!count) {
 		NV_FAIL("No CUDA devices found");
@@ -80,7 +85,11 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 		debug("Loading up CUDA on device %u", device);
 	}
 #endif
-	CU_FAILED(cu->cuCtxCreate(&enc->cu_ctx, 0, device))
+	const int64_t create_begin = vg_startup_begin();
+	const CUresult created = cu->cuCtxCreate(&enc->cu_ctx, 0, device);
+	vg_startup_end("cuda.cuCtxCreate", create_begin, created == CUDA_SUCCESS);
+	if (!cuda_error_check(enc, created, __FUNCTION__, "cu->cuCtxCreate(&enc->cu_ctx, 0, device)"))
+		return false;
 	CU_FAILED(cu->cuCtxPopCurrent(NULL))
 
 	return true;

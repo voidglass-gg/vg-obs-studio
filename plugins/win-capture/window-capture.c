@@ -6,6 +6,7 @@
 #include "dc-capture.h"
 #include "audio-helpers.h"
 #include "compat-helpers.h"
+#include <util/vg-startup.h>
 #ifdef OBS_LEGACY
 #include "../../libobs/util/platform.h"
 #include "../../libobs-winrt/winrt-capture.h"
@@ -101,6 +102,7 @@ struct window_capture {
 
 	float resize_timer;
 	float check_window_timer;
+	int64_t first_lookup;
 	float cursor_check_time;
 
 	HWND window;
@@ -345,6 +347,8 @@ static void *wc_create(obs_data_t *settings, obs_source_t *source)
 
 	update_settings(wc, settings);
 	log_settings(wc, settings);
+	if (wc->method == METHOD_WGC && wc->strict_match)
+		wc->first_lookup = vg_startup_begin();
 	return wc;
 }
 
@@ -637,12 +641,18 @@ static void wc_tick(void *data, float seconds)
 
 		wc->check_window_timer = 0.0f;
 
+		const int64_t lookup = wc->first_lookup ? vg_startup_begin() : 0;
 		if (wc->method == METHOD_WGC)
 			wc->window = ms_find_window_top_level(strict ? EXCLUDE_MINIMIZED : INCLUDE_MINIMIZED,
 							      strict ? WINDOW_PRIORITY_EXACT : wc->priority, wc->class,
 							      wc->title, wc->executable);
 		else
 			wc->window = ms_find_window(INCLUDE_MINIMIZED, wc->priority, wc->class, wc->title, wc->executable);
+		if (lookup) {
+			vg_startup_end("wgc.lookup", lookup, wc->window != NULL);
+			vg_startup_end("wgc.created_to_lookup", wc->first_lookup, wc->window != NULL);
+			wc->first_lookup = 0;
+		}
 		if (!wc->window) {
 			if (wc->capture.valid)
 				dc_capture_free(&wc->capture);
@@ -752,8 +762,10 @@ static void wc_tick(void *data, float seconds)
 	} else if (wc->method == METHOD_WGC) {
 		if (wc->window && (wc->capture_winrt == NULL)) {
 			if (!wc->previously_failed) {
+				const int64_t begin = vg_startup_begin();
 				wc->capture_winrt = wc->exports.winrt_capture_init_window(
 					wc->cursor, wc->window, wc->client_area, wc->force_sdr);
+				vg_startup_end("wgc.init", begin, wc->capture_winrt != NULL);
 
 				if (!wc->capture_winrt) {
 					wc->previously_failed = true;

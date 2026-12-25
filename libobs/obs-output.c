@@ -26,6 +26,7 @@
 #define VGDX_STREAM L"queue"
 #define VGDX_CAPACITY 65536
 #include "obs-vg-trace.h"
+#include "util/vg-startup.h"
 
 #include "obs-av1.h"
 #include "obs-video-resume.h"
@@ -2998,12 +2999,20 @@ bool obs_output_can_begin_data_capture(const obs_output_t *output, uint32_t flag
 	return can_begin_data_capture(output);
 }
 
+static bool initialize_traced_encoder(obs_encoder_t *encoder, const char *phase)
+{
+	const int64_t begin = vg_startup_begin();
+	const bool ok = obs_encoder_initialize(encoder);
+	vg_startup_end(phase, begin, ok);
+	return ok;
+}
+
 static inline bool initialize_audio_encoders(obs_output_t *output)
 {
 	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
 		obs_encoder_t *audio = output->audio_encoders[i];
 
-		if (audio && !obs_encoder_initialize(audio)) {
+		if (audio && !initialize_traced_encoder(audio, "encoder.audio")) {
 			obs_output_set_last_error(output, obs_encoder_get_last_error(audio));
 			return false;
 		}
@@ -3017,7 +3026,7 @@ static inline bool initialize_video_encoders(obs_output_t *output)
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		obs_encoder_t *video = output->video_encoders[i];
 
-		if (video && !obs_encoder_initialize(video)) {
+		if (video && !initialize_traced_encoder(video, "encoder.video")) {
 			obs_output_set_last_error(output, obs_encoder_get_last_error(video));
 			return false;
 		}

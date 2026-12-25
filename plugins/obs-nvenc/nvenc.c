@@ -3,6 +3,7 @@
 #include <obs-nal.h>
 #include <util/darray.h>
 #include <util/dstr.h>
+#include <util/vg-startup.h>
 
 #ifdef _WIN32
 #include "nvenc-receipt.h"
@@ -899,36 +900,31 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 		break;
 	}
 
-	if (!init_nvenc(encoder))
-		goto fail;
+#define NVENC_STEP(phase, call)                                \
+	do {                                                    \
+		const int64_t begin = vg_startup_begin();       \
+		const bool ok = (call);                         \
+		vg_startup_end(phase, begin, ok);                \
+		if (!ok)                                         \
+			goto fail;                               \
+	} while (0)
+	NVENC_STEP("nvenc.api", init_nvenc(encoder));
 
 #ifdef _WIN32
-	if (texture ? !d3d11_init(enc, settings) : !init_cuda(encoder))
-		goto fail;
+	NVENC_STEP("nvenc.device_api", texture ? d3d11_init(enc, settings) : init_cuda(encoder));
 #else
 	if (!init_cuda(encoder))
 		goto fail;
 #endif
 
-	if (NV_FAILED(nv_create_instance(&init)))
-		goto fail;
-
-	if (!cuda_ctx_init(enc, settings, texture))
-		goto fail;
-
-	if (!init_session(enc)) {
-		goto fail;
-	}
-	if (!init_encoder(enc, codec, settings, encoder)) {
-		goto fail;
-	}
-	if (!init_bitstreams(enc)) {
-		goto fail;
-	}
+	NVENC_STEP("nvenc.instance", !NV_FAILED(nv_create_instance(&init)));
+	NVENC_STEP("nvenc.context", cuda_ctx_init(enc, settings, texture));
+	NVENC_STEP("nvenc.session", init_session(enc));
+	NVENC_STEP("nvenc.encoder", init_encoder(enc, codec, settings, encoder));
+	NVENC_STEP("nvenc.bitstreams", init_bitstreams(enc));
 
 #ifdef _WIN32
-	if (texture ? !d3d11_init_textures(enc) : !cuda_init_surfaces(enc))
-		goto fail;
+	NVENC_STEP("nvenc.surfaces", texture ? d3d11_init_textures(enc) : cuda_init_surfaces(enc));
 	if (!texture && !verify_opened_session(enc, settings)) {
 		NV_FAIL("Cannot verify opened NVENC device or codec");
 		goto fail;
@@ -937,6 +933,7 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	if (!cuda_init_surfaces(enc))
 		goto fail;
 #endif
+#undef NVENC_STEP
 
 	enc->codec = codec;
 

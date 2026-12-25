@@ -1,4 +1,5 @@
 #include "winrt-capture.h"
+#include <util/vg-startup.h>
 #include "owned-close-queue.hpp"
 #include "close-witness.hpp"
 #include <cinttypes>
@@ -280,6 +281,7 @@ struct winrt_capture {
 
 	gs_texture_t *texture;
 	bool texture_written;
+	int64_t first_texture_start = vg_startup_begin();
 	winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
 	winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice device{nullptr};
 	ComPtr<ID3D11DeviceContext> context;
@@ -441,6 +443,10 @@ bool winrt_capture::copy_texture(ID3D11Texture2D *surface, const D3D11_BOX &box,
 	texture_width = width;
 	texture_height = height;
 	texture_written = true;
+	if (first_texture_start) {
+		vg_startup_end("wgc.first_copy", first_texture_start, true);
+		first_texture_start = 0;
+	}
 	return true;
 }
 
