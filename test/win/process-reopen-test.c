@@ -311,10 +311,12 @@ static void check_cut_grid(void)
 }
 
 void check_interleave(void);
+void check_encoder_eof(void);
 
 int main(void)
 {
 	check_interleave();
+	check_encoder_eof();
 	check_reserve(false);
 	check_reserve(true);
 	check_cut_grid();
