@@ -389,7 +389,8 @@ static void vg_mka_eof(void *data, calldata_t *cd)
 	if (stream->audio_only && active(stream) && stopping(stream) &&
 	    stream->stop_ts == calldata_int(cd, "cut") / 1000) {
 		VGDX("mkaEof", stream->output, stream->stop_ts, 0, 0, 0, 0, 0, 0, 0);
-		deactivate(stream, calldata_bool(cd, "failed") ? OBS_OUTPUT_ENCODE_ERROR : 0);
+		const bool failed = calldata_bool(cd, "failed") || os_atomic_load_bool(&stream->vg_drain_aborted);
+		deactivate(stream, failed ? OBS_OUTPUT_ENCODE_ERROR : 0);
 	}
 }
 
@@ -1300,10 +1301,10 @@ void ffmpeg_mux_stop(void *data, uint64_t ts)
 {
 	struct ffmpeg_muxer *stream = data;
 
-	/* A forced stop can race a deferred packet already in the pipe.
-	 * Keep the graph cutoff immutable. Let the packet owner close the
-	 * helper on its next delivery, without confirming a truncated file. */
-	if (!ts && !stream->audio_only && stopping(stream) && (stream->vg_pcm_cut_us || stream->vg_file_cut_ns)) {
+	/* Keep the dated stop immutable when a force races deferred delivery.
+	 * A companion MKA may have only its queued graph EOF left to close the
+	 * helper. Replacing stop_ts with zero would reject that last callback. */
+	if (!ts && stopping(stream) && (stream->vg_pcm_cut_us || stream->vg_file_cut_ns)) {
 		os_atomic_set_bool(&stream->vg_drain_aborted, true);
 		VGDX("muxAbort", stream->output, stream->vg_pcm_cut_us, 0, 0, 0, 0, 0, 0, 0);
 		return;
