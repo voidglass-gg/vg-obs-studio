@@ -200,8 +200,9 @@ static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nv
 		if (nvsurf->mapped_res) {
 			nv.nvEncUnmapInputResource(enc->session, nvsurf->mapped_res);
 		}
-		nv.nvEncUnregisterResource(enc->session, nvsurf->res);
-		if (current)
+		/* If NVENC still owns the array, leave it to context destruction after session teardown. */
+		const NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, nvsurf->res);
+		if (current && status == NV_ENC_SUCCESS)
 			cu->cuArrayDestroy(nvsurf->tex);
 	}
 }

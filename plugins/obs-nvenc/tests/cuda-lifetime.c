@@ -9,11 +9,11 @@
 #error This fixture requires assertions
 #endif
 
-static enum { NONE, PUSH, ALLOCATE, REGISTER, PIN, COPY, UNPIN } fault;
+static enum { NONE, PUSH, ALLOCATE, REGISTER, PIN, COPY, UNPIN, UNMAP, UNREGISTER } fault;
 static size_t fail_at, depth, created, pinned, copied;
 static bool session_alive;
 static struct surface {
-	bool allocated, registered, mapped;
+	bool allocated, registered, mapped, unmap_failed, unregister_failed;
 } surfaces[2];
 static uint8_t data[3][64];
 static size_t width, planes;
@@ -84,7 +84,7 @@ static CUresult CUDAAPI allocate(CUarray *array, const CUDA_ARRAY3D_DESCRIPTOR *
 static CUresult CUDAAPI free_array(CUarray array)
 {
 	struct surface *s = (struct surface *)array;
-	assert(depth && s->allocated && !s->registered);
+	assert(session_alive && depth && s->allocated && !s->registered);
 	s->allocated = false;
 	return CUDA_SUCCESS;
 }
@@ -104,6 +104,10 @@ static NVENCSTATUS NVENCAPI unmap_array(void *session, NV_ENC_INPUT_PTR mapped)
 {
 	struct surface *s = mapped;
 	assert(session_alive && s->registered && s->mapped);
+	if (fault == UNMAP && s == &surfaces[fail_at]) {
+		s->unmap_failed = true;
+		return NV_ENC_ERR_GENERIC;
+	}
 	s->mapped = false;
 	return NV_ENC_SUCCESS;
 }
@@ -111,7 +115,11 @@ static NVENCSTATUS NVENCAPI unmap_array(void *session, NV_ENC_INPUT_PTR mapped)
 static NVENCSTATUS NVENCAPI unregister_array(void *session, NV_ENC_REGISTERED_PTR resource)
 {
 	struct surface *s = resource;
-	assert(session_alive && s->registered && !s->mapped);
+	assert(session_alive && s->registered && !s->unregister_failed && s->mapped == s->unmap_failed);
+	if (s->mapped || (fault == UNREGISTER && s == &surfaces[fail_at])) {
+		s->unregister_failed = true;
+		return NV_ENC_ERR_GENERIC;
+	}
 	s->registered = false;
 	return NV_ENC_SUCCESS;
 }
@@ -119,8 +127,11 @@ static NVENCSTATUS NVENCAPI unregister_array(void *session, NV_ENC_REGISTERED_PT
 static NVENCSTATUS NVENCAPI destroy_encoder(void *session)
 {
 	assert(session_alive && session == &session_alive);
-	for (size_t i = 0; i < created; i++)
-		assert(!surfaces[i].registered && (fault == PUSH || !surfaces[i].allocated));
+	for (size_t i = 0; i < created; i++) {
+		const bool retained = (fault == UNMAP || fault == UNREGISTER) && i == fail_at;
+		assert(surfaces[i].unregister_failed == retained && surfaces[i].registered == retained);
+		assert(surfaces[i].allocated == (fault == PUSH || retained));
+	}
 	session_alive = false;
 	return NV_ENC_SUCCESS;
 }
@@ -128,6 +139,8 @@ static NVENCSTATUS NVENCAPI destroy_encoder(void *session)
 static CUresult CUDAAPI destroy_context(CUcontext context)
 {
 	assert(!depth && !session_alive);
+	for (size_t i = 0; i < created; i++)
+		assert(surfaces[i].allocated == (fault == PUSH || surfaces[i].unregister_failed));
 	created = 0;
 	memset(surfaces, 0, sizeof(surfaces));
 	return CUDA_SUCCESS;
@@ -227,6 +240,16 @@ int main(void)
 	fault = PUSH;
 	nvenc_destroy(enc);
 	assert(!depth && !session_alive && !created);
+	for (fault = UNMAP; fault <= UNREGISTER; ++fault) {
+		for (fail_at = 0; fail_at < 2; ++fail_at) {
+			enc = make_encoder(VIDEO_FORMAT_NV12);
+			assert(cuda_init_surfaces(enc));
+			surfaces[fail_at].mapped = true;
+			enc->surfaces.array[fail_at].mapped_res = (void *)&surfaces[fail_at];
+			nvenc_destroy(enc);
+			assert(!depth && !session_alive && !created);
+		}
+	}
 	check_frame(VIDEO_FORMAT_NV12);
 	check_frame(VIDEO_FORMAT_P010);
 	check_frame(VIDEO_FORMAT_I444);
