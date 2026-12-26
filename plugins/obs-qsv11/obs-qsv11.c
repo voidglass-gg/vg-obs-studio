@@ -105,8 +105,6 @@ struct obs_qsv {
 /* ------------------------------------------------------------------------- */
 
 static pthread_mutex_t g_QsvLock = PTHREAD_MUTEX_INITIALIZER;
-static unsigned short g_verMajor;
-static unsigned short g_verMinor;
 
 static const char *obs_qsv_getname_v1(void *type_data)
 {
@@ -801,13 +799,6 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 		warn("bad settings specified");
 	}
 
-	qsv_encoder_version(&g_verMajor, &g_verMinor);
-
-	blog(LOG_INFO,
-	     "\tmajor:          %d\n"
-	     "\tminor:          %d",
-	     g_verMajor, g_verMinor);
-
 	if (!obsqsv->context) {
 		bfree(obsqsv);
 		return NULL;
@@ -837,7 +828,8 @@ static void *obs_qsv_create_tex(enum qsv_codec codec, obs_data_t *settings, obs_
 				const char *fallback_id)
 {
 	struct obs_video_info ovi;
-	obs_get_video_info(&ovi);
+	if (!obs_get_video_info(&ovi) || ovi.adapter >= adapter_count)
+		return NULL;
 
 	if (!adapters[ovi.adapter].is_intel) {
 		blog(LOG_INFO, ">>> app not on intel GPU, fall back to old qsv encoder");

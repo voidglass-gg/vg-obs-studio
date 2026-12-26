@@ -83,6 +83,10 @@ bool obs_module_load(void)
 	bool hevc_supported = false;
 	for (size_t i = 0; i < adapter_count; i++) {
 		struct adapter_info *adapter = &adapters[i];
+#ifdef _WIN32
+		if (adapter->is_intel)
+			adapter_index = i;
+#endif
 		avc_supported |= adapter->is_intel;
 		av1_supported |= adapter->is_intel && adapter->supports_av1;
 		hevc_supported |= adapter->is_intel && adapter->supports_hevc;
