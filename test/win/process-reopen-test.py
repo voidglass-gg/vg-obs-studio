@@ -33,6 +33,7 @@ code += section(source, 'static inline uint64_t conv_frames_to_time', 'enum conv
 code += routine(source, 'process_audio_source_tick') + routine(source, 'obs_source_audio_render')
 code += section(audio, 'struct ts_info {', 'static void push_audio_tree(')
 code += section(audio, 'static inline size_t convert_time_to_frames', 'static inline bool audio_buffering_maxed')
+code += routine(audio, 'vg_hold_window')
 (work / 'reopen.inc').write_text(code, encoding='utf-8', newline='\n')
 dispatch = ('vg_after_file_cut', 'vg_file_ready', 'vg_file_send', 'has_higher_opposing_ts',
             'count_streamable_frames', 'vg_finalizing', 'vg_next', 'send_interleaved', 'vg_dispatch_task',

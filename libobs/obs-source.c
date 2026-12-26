@@ -1680,6 +1680,28 @@ static inline uint32_t vg_append_prefix(uint64_t head, size_t queued, uint64_t t
 	return keep + (next < cut);
 }
 
+/* audio_buf_mutex held. A forward jump pays only the skipped part of
+ * the mixer's already retired interval. Keep the remaining debt across
+ * packets and append the first live sample at the committed frontier. */
+static bool vg_retire_overlap(obs_source_t *source, struct audio_data *in, size_t sample_rate,
+			      size_t process_gap, bool push_back)
+{
+	if (process_gap && process_gap < source->vg_skip) {
+		source->vg_skip -= (uint32_t)process_gap;
+		push_back = true;
+	} else if (!push_back) {
+		source->vg_skip = 0;
+	}
+	const uint32_t skip = source->vg_skip < in->frames ? source->vg_skip : in->frames;
+	source->vg_skip -= skip;
+	source->vg_expired += skip;
+	in->frames -= skip;
+	in->timestamp += conv_frames_to_time(sample_rate, skip);
+	for (size_t i = 0; i < 2; i++)
+		in->data[i] += skip * sizeof(float);
+	return push_back;
+}
+
 static void source_output_audio_data(obs_source_t *source, const struct audio_data *data)
 {
 	size_t sample_rate = audio_output_get_sample_rate(obs->audio.audio);
@@ -1689,7 +1711,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 	int64_t sync_offset;
 	bool using_direct_ts = false;
 	bool push_back = false;
-	uint32_t process_gap = 0;
+	size_t process_gap = 0;
 	const bool process = source->process_tail.enabled && sample_rate == 48000 &&
 			     audio_output_get_channels(obs->audio.audio) == 2;
 
@@ -1732,10 +1754,10 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 		/* Process loopback can advance its QPC clock when the owner
 		 * reopens a render stream without changing PID. Smoothing a
 		 * real gap dates every following packet too early. Keep the
-		 * direct date for placement, including the second append test. */
-		if (process && using_direct_ts && in.timestamp > source->next_audio_ts_min &&
-		    diff < TS_SMOOTHING_THRESHOLD)
-			process_gap = (uint32_t)conv_time_to_frames(sample_rate, diff);
+		 * direct date for placement, including the second append test.
+		 * Retired audio may span several windows, even beyond smoothing. */
+		if (process && using_direct_ts && in.timestamp > source->next_audio_ts_min)
+			process_gap = conv_time_to_frames(sample_rate, diff);
 
 		if (diff > MAX_TS_VAR && !using_direct_ts)
 			handle_ts_jump(source, source->next_audio_ts_min, in.timestamp, diff, os_time);
@@ -1743,7 +1765,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 			if (source->async_unbuffered && source->async_decoupled)
 				source->timing_adjust = os_time - in.timestamp;
 			in.timestamp = source->next_audio_ts_min;
-		} else if (!process_gap) {
+		} else if (diff >= TS_SMOOTHING_THRESHOLD) {
 			blog(LOG_DEBUG,
 			     "Audio timestamp for '%s' exceeded TS_SMOOTHING_THRESHOLD, diff=%" PRIu64
 			     " ns, expected %" PRIu64 ", input %" PRIu64,
@@ -1813,25 +1835,8 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 			 * at their original offsets even for a straddling packet. */
 			source->vg_frozen = (uint32_t)(source->audio_input_buf[0].size / sizeof(float));
 		}
-		if ((source->vg_epoch || process) && source->vg_skip) {
-			/* The prior short prefix has already been consumed at its
-			 * true time. Do not shift a late suffix into the next window. */
-			/* A forward gap can cover all or part of an already
-			 * retired interval. Never replay the overlapping suffix. */
-			if (process_gap && process_gap < source->vg_skip) {
-				source->vg_skip -= process_gap;
-				push_back = true;
-			} else if (!push_back) {
-				source->vg_skip = 0;
-			}
-			const uint32_t skip = source->vg_skip < in.frames ? source->vg_skip : in.frames;
-			source->vg_skip -= skip;
-			source->vg_expired += skip;
-			in.frames -= skip;
-			in.timestamp += conv_frames_to_time(sample_rate, skip);
-			for (size_t i = 0; i < 2; i++)
-				in.data[i] += skip * sizeof(float);
-		}
+		if ((source->vg_epoch || process) && source->vg_skip)
+			push_back = vg_retire_overlap(source, &in, sample_rate, process_gap, push_back);
 		if (source->vg_epoch && os_atomic_load_long(&obs->audio.drain.phase) >= VG_CLOSING) {
 			const uint64_t cut = obs->audio.drain.cut;
 			if (in.timestamp >= cut || cut - in.timestamp < conv_frames_to_time(sample_rate, in.frames)) {
