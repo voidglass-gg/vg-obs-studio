@@ -1,6 +1,9 @@
 #include "common_utils.h"
 #include "probe-inventory.hpp"
+#include "vpl-session.hpp"
 #include "common_directx11.h"
+
+#include <memory>
 
 #include <util/windows/device-enum.h>
 #include <util/config-file.h>
@@ -19,106 +22,48 @@
 mfxStatus Initialize(mfxVersion ver, mfxSession *pSession, mfxFrameAllocator *pmfxAllocator, mfxHDL *deviceHandle,
 		     bool bCreateSharedHandles, enum qsv_codec codec, void **data)
 {
-	UNUSED_PARAMETER(codec);
-	UNUSED_PARAMETER(data);
+	UNUSED_PARAMETER(ver);
+	UNUSED_PARAMETER(bCreateSharedHandles);
+	if (!pSession || !pmfxAllocator || !deviceHandle || !data)
+		return MFX_ERR_NULL_PTR;
+	if (adapter_index >= adapter_count)
+		return MFX_ERR_NOT_FOUND;
 
-	obs_video_info ovi;
-	obs_get_video_info(&ovi);
-	mfxU32 adapter_idx = ovi.adapter;
-	mfxU32 idx_adjustment = 0;
+	const auto &card = adapters[adapter_index];
+	if (!card.is_intel || !card.luid || (codec == QSV_CODEC_AV1 && !card.supports_av1) ||
+	    (codec == QSV_CODEC_HEVC && !card.supports_hevc))
+		return MFX_ERR_UNSUPPORTED;
 
-	// Select current adapter - will be iGPU if exists due to adapter reordering
-	if (codec == QSV_CODEC_AV1 && !adapters[adapter_idx].supports_av1) {
-		for (mfxU32 i = 0; i < MAX_ADAPTERS; i++) {
-			if (!adapters[i].is_intel) {
-				idx_adjustment++;
-				continue;
-			}
-			if (adapters[i].supports_av1) {
-				adapter_idx = i;
-				break;
-			}
-		}
-	} else if (!adapters[adapter_idx].is_intel) {
-		for (mfxU32 i = 0; i < MAX_ADAPTERS; i++) {
-			if (adapters[i].is_intel) {
-				adapter_idx = i;
-				break;
-			}
-			idx_adjustment++;
-		}
+	auto owner = std::make_unique<VplSession>();
+	auto sts = owner->open();
+	if (sts != MFX_ERR_NONE)
+		return sts;
+	const auto session = owner->get();
+
+	if (!*deviceHandle) {
+		sts = CreateHWDevice(card.luid, deviceHandle);
+		if (sts != MFX_ERR_NONE)
+			return sts;
 	}
+	sts = MFXVideoCORE_SetHandle(session, DEVICE_MGR_TYPE, *deviceHandle);
+	if (sts != MFX_ERR_NONE)
+		return sts;
+	if (!MatchesIntelDevice(session, *deviceHandle, card.luid))
+		return MFX_ERR_DEVICE_FAILED;
 
-	adapter_idx -= idx_adjustment;
-	mfxStatus sts = MFX_ERR_NONE;
-	mfxVariant impl;
+	pmfxAllocator->pthis = session;
+	pmfxAllocator->Alloc = simple_alloc;
+	pmfxAllocator->Free = simple_free;
+	pmfxAllocator->Lock = simple_lock;
+	pmfxAllocator->Unlock = simple_unlock;
+	pmfxAllocator->GetHDL = simple_gethdl;
+	sts = MFXVideoCORE_SetFrameAllocator(session, pmfxAllocator);
+	if (sts != MFX_ERR_NONE)
+		return sts;
 
-	// If mfxFrameAllocator is provided it means we need to setup DirectX device and memory allocator
-	if (pmfxAllocator) {
-		// Initialize Intel VPL Session
-		mfxLoader loader = MFXLoad();
-		mfxConfig cfg = MFXCreateConfig(loader);
-
-		impl.Type = MFX_VARIANT_TYPE_U32;
-		impl.Data.U32 = MFX_IMPL_TYPE_HARDWARE;
-		MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.Impl", impl);
-
-		impl.Type = MFX_VARIANT_TYPE_U32;
-		impl.Data.U32 = INTEL_VENDOR_ID;
-		MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.VendorID", impl);
-
-		impl.Type = MFX_VARIANT_TYPE_U32;
-		impl.Data.U32 = MFX_ACCEL_MODE_VIA_D3D11;
-		MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.AccelerationMode", impl);
-
-		sts = MFXCreateSession(loader, adapter_idx, pSession);
-		MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
-
-		// Create DirectX device context
-		if (deviceHandle == NULL || *deviceHandle == NULL) {
-			sts = CreateHWDevice(*pSession, deviceHandle, NULL, bCreateSharedHandles);
-			MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
-		}
-
-		if (deviceHandle == NULL || *deviceHandle == NULL)
-			return MFX_ERR_DEVICE_FAILED;
-
-		// Provide device manager to VPL
-		sts = MFXVideoCORE_SetHandle(*pSession, DEVICE_MGR_TYPE, *deviceHandle);
-		MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
-
-		pmfxAllocator->pthis = *pSession; // We use VPL session ID as the allocation identifier
-		pmfxAllocator->Alloc = simple_alloc;
-		pmfxAllocator->Free = simple_free;
-		pmfxAllocator->Lock = simple_lock;
-		pmfxAllocator->Unlock = simple_unlock;
-		pmfxAllocator->GetHDL = simple_gethdl;
-
-		// Since we are using video memory we must provide VPL with an external allocator
-		sts = MFXVideoCORE_SetFrameAllocator(*pSession, pmfxAllocator);
-		MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
-
-	} else {
-		// Initialize Intel VPL Session
-		mfxLoader loader = MFXLoad();
-		mfxConfig cfg = MFXCreateConfig(loader);
-
-		impl.Type = MFX_VARIANT_TYPE_U32;
-		impl.Data.U32 = MFX_IMPL_TYPE_HARDWARE;
-		MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.Impl", impl);
-
-		impl.Type = MFX_VARIANT_TYPE_U32;
-		impl.Data.U32 = INTEL_VENDOR_ID;
-		MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.VendorID", impl);
-
-		impl.Type = MFX_VARIANT_TYPE_U32;
-		impl.Data.U32 = MFX_ACCEL_MODE_VIA_D3D9;
-		MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.AccelerationMode", impl);
-
-		sts = MFXCreateSession(loader, adapter_idx, pSession);
-		MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
-	}
-	return sts;
+	*pSession = session;
+	*data = owner.release();
+	return MFX_ERR_NONE;
 }
 
 void Release()
@@ -126,7 +71,12 @@ void Release()
 	CleanupHWDevice();
 }
 
-void ReleaseSessionData(void *) {}
+void ReleaseSessionData(void *data)
+{
+	std::unique_ptr<VplSession> owner(static_cast<VplSession *>(data));
+	if (owner && owner->close() != MFX_ERR_NONE)
+		blog(LOG_WARNING, "QSV session close failed");
+}
 
 void mfxGetTime(mfxTime *timestamp)
 {

@@ -4,10 +4,10 @@
 #include <obs-encoder.h>
 #include <map>
 
-ID3D11Device *g_pD3D11Device = nullptr;
-ID3D11DeviceContext *g_pD3D11Ctx = nullptr;
-IDXGIFactory2 *g_pDXGIFactory = nullptr;
-IDXGIAdapter *g_pAdapter = nullptr;
+// The plugin serializes open/encode/close under g_QsvLock. The last encoder
+// releases this pair after its oneVPL session has closed.
+static CComPtr<ID3D11Device> g_pD3D11Device;
+static CComPtr<ID3D11DeviceContext> g_pD3D11Ctx;
 
 std::map<mfxMemId *, mfxHDL> allocResponses;
 std::map<mfxHDL, mfxFrameAllocResponse> allocDecodeResponses;
@@ -19,126 +19,87 @@ typedef struct {
 	mfxU16 rw;
 } CustomMemId;
 
-const struct {
-	mfxIMPL impl;     // actual implementation
-	mfxU32 adapterID; // device adapter number
-} implTypes[] = {{MFX_IMPL_HARDWARE, 0}, {MFX_IMPL_HARDWARE2, 1}, {MFX_IMPL_HARDWARE3, 2}, {MFX_IMPL_HARDWARE4, 3}};
-
-// =================================================================
-// DirectX functionality required to manage DX11 device and surfaces
-//
-
-IDXGIAdapter *GetIntelDeviceAdapterHandle(mfxSession session)
+static CComPtr<IDXGIAdapter1> find_intel_adapter(uint64_t expected_luid)
 {
-	mfxU32 adapterNum = 0;
-	mfxIMPL impl;
+	CComPtr<IDXGIFactory1> factory;
+	if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+		return nullptr;
 
-	MFXQueryIMPL(session, &impl);
-
-	mfxIMPL baseImpl = MFX_IMPL_BASETYPE(impl); // Extract Media SDK base implementation type
-
-	// get corresponding adapter number
-	for (mfxU8 i = 0; i < sizeof(implTypes) / sizeof(implTypes[0]); i++) {
-		if (implTypes[i].impl == baseImpl) {
-			adapterNum = implTypes[i].adapterID;
-			break;
-		}
+	CComPtr<IDXGIAdapter1> result;
+	for (UINT i = 0;; ++i) {
+		CComPtr<IDXGIAdapter1> adapter;
+		const auto hr = factory->EnumAdapters1(i, &adapter);
+		if (hr == DXGI_ERROR_NOT_FOUND)
+			return result;
+		DXGI_ADAPTER_DESC1 desc{};
+		if (i >= MAX_ADAPTERS || FAILED(hr) || !adapter || FAILED(adapter->GetDesc1(&desc)))
+			return nullptr;
+		if (desc.VendorId != INTEL_VENDOR_ID)
+			continue;
+		if (result || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+		    memcmp(&desc.AdapterLuid, &expected_luid, sizeof(expected_luid)))
+			return nullptr;
+		result = adapter;
 	}
-
-	HRESULT hres = CreateDXGIFactory1(__uuidof(IDXGIFactory2), (void **)(&g_pDXGIFactory));
-	if (FAILED(hres))
-		return NULL;
-
-	IDXGIAdapter *adapter;
-	hres = g_pDXGIFactory->EnumAdapters(adapterNum, &adapter);
-	if (FAILED(hres))
-		return NULL;
-
-	return adapter;
 }
 
-// Create HW device context
-mfxStatus CreateHWDevice(mfxSession session, mfxHDL *deviceHandle, HWND hWnd, bool bCreateSharedHandles)
+mfxStatus CreateHWDevice(uint64_t expected_luid, mfxHDL *deviceHandle)
 {
-	//Note: not using bCreateSharedHandles for DX11 -- for API consistency only
-	hWnd;                 // Window handle not required by DX11 since we do not showcase rendering.
-	bCreateSharedHandles; // For rendering, not used here. Just for consistencies sake.
-
-	HRESULT hres = S_OK;
-
-	static D3D_FEATURE_LEVEL FeatureLevels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
-						    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
-	D3D_FEATURE_LEVEL pFeatureLevelsOut;
-
-	g_pAdapter = GetIntelDeviceAdapterHandle(session);
-	if (NULL == g_pAdapter)
+	const auto adapter = find_intel_adapter(expected_luid);
+	if (!adapter)
 		return MFX_ERR_DEVICE_FAILED;
 
-	UINT dxFlags = 0;
-	//UINT dxFlags = D3D11_CREATE_DEVICE_DEBUG;
-
-	hres = D3D11CreateDevice(g_pAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, dxFlags, FeatureLevels,
-				 (sizeof(FeatureLevels) / sizeof(FeatureLevels[0])), D3D11_SDK_VERSION, &g_pD3D11Device,
-				 &pFeatureLevelsOut, &g_pD3D11Ctx);
-	if (FAILED(hres))
+	static constexpr D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+						       D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+	CComPtr<ID3D11Device> device;
+	CComPtr<ID3D11DeviceContext> context;
+	if (FAILED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, _countof(levels),
+				     D3D11_SDK_VERSION, &device, nullptr, &context)))
 		return MFX_ERR_DEVICE_FAILED;
 
-	// turn on multithreading for the DX11 context
-	CComQIPtr<ID3D10Multithread> p_mt(g_pD3D11Ctx);
-	if (p_mt)
-		p_mt->SetMultithreadProtected(true);
-	else
+	CComQIPtr<ID3D10Multithread> multithread(context);
+	if (!multithread)
 		return MFX_ERR_DEVICE_FAILED;
-
-	*deviceHandle = (mfxHDL)g_pD3D11Device;
-
+	multithread->SetMultithreadProtected(true);
+	g_pD3D11Device.Attach(device.Detach());
+	g_pD3D11Ctx.Attach(context.Detach());
+	*deviceHandle = g_pD3D11Device.p;
 	return MFX_ERR_NONE;
 }
 
-void SetHWDeviceContext(CComPtr<ID3D11DeviceContext> devCtx)
+bool MatchesIntelDevice(mfxSession session, mfxHDL handle, uint64_t expected_luid)
 {
-	g_pD3D11Ctx = devCtx;
-	devCtx->GetDevice(&g_pD3D11Device);
+	mfxIMPL impl{};
+	if (MFXQueryIMPL(session, &impl) != MFX_ERR_NONE || (impl & 0x0f00) != MFX_IMPL_VIA_D3D11)
+		return false;
+	switch (MFX_IMPL_BASETYPE(impl)) {
+	case MFX_IMPL_HARDWARE:
+	case MFX_IMPL_HARDWARE2:
+	case MFX_IMPL_HARDWARE3:
+	case MFX_IMPL_HARDWARE4:
+		break;
+	default:
+		return false;
+	}
+
+	// Use the device accepted by SetHandle. The tested Intel 2.15 runtime
+	// returns that same pointer without an extra reference from GetHandle.
+	mfxPlatform platform{};
+	if (!handle || MFXVideoCORE_QueryPlatform(session, &platform) != MFX_ERR_NONE || !platform.DeviceId)
+		return false;
+	CComQIPtr<IDXGIDevice> dxgi(static_cast<ID3D11Device *>(handle));
+	CComPtr<IDXGIAdapter> adapter;
+	DXGI_ADAPTER_DESC desc{};
+	return dxgi && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc)) &&
+	       desc.VendorId == INTEL_VENDOR_ID && desc.DeviceId == platform.DeviceId &&
+	       !memcmp(&desc.AdapterLuid, &expected_luid, sizeof(expected_luid));
 }
 
-// Free HW device context
 void CleanupHWDevice()
 {
-	if (g_pAdapter) {
-		g_pAdapter->Release();
-		g_pAdapter = NULL;
-	}
-	if (g_pD3D11Device) {
-		g_pD3D11Device->Release();
-		g_pD3D11Device = NULL;
-	}
-	if (g_pD3D11Ctx) {
-		g_pD3D11Ctx->Release();
-		g_pD3D11Ctx = NULL;
-	}
-	if (g_pDXGIFactory) {
-		g_pDXGIFactory->Release();
-		g_pDXGIFactory = NULL;
-	}
+	g_pD3D11Ctx.Release();
+	g_pD3D11Device.Release();
 }
-
-CComPtr<ID3D11DeviceContext> GetHWDeviceContext()
-{
-	return g_pD3D11Ctx;
-}
-
-/* (Lain) Functions currently unused */
-#if 0
-void ClearYUVSurfaceD3D(mfxMemId memId)
-{
-    // TBD
-}
-
-void ClearRGBSurfaceD3D(mfxMemId memId)
-{
-    // TBD
-}
-#endif
 
 //
 // Intel Media SDK memory allocator entrypoints....
