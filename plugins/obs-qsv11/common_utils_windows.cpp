@@ -1,4 +1,5 @@
 #include "common_utils.h"
+#include "probe-inventory.hpp"
 #include "common_directx11.h"
 
 #include <util/windows/device-enum.h>
@@ -150,32 +151,43 @@ void util_cpuid(int cpuinfo[4], int flags)
 
 static bool enum_luids(void *param, uint32_t idx, uint64_t luid)
 {
-	struct dstr *cmd = (struct dstr *)param;
-	dstr_catf(cmd, " %" PRIx64, luid);
-	UNUSED_PARAMETER(idx);
+	auto &inventory = *static_cast<probe_inventory *>(param);
+	if (idx != inventory.count || idx >= MAX_ADAPTERS || !luid) {
+		inventory.valid = false;
+		return false;
+	}
+	inventory.luids[inventory.count++] = luid;
 	return true;
 }
 
 void check_adapters(struct adapter_info *adapters, size_t *adapter_count)
 {
+	const auto capacity = *adapter_count;
+	*adapter_count = 0;
+	probe_inventory inventory;
+	enum_graphics_device_luids(enum_luids, &inventory);
+	if (!inventory.valid || !inventory.count || inventory.count > capacity)
+		return;
+
 	char *test_exe = os_get_executable_path_ptr("obs-qsv-test.exe");
 	struct dstr cmd = {0};
 	struct dstr caps_str = {0};
-	os_process_pipe_t *pp = nullptr;
 	config_t *config = nullptr;
 	const char *error = nullptr;
 	size_t config_adapter_count;
+	bool invalid = false;
 
 	dstr_init_move_array(&cmd, test_exe);
 	dstr_insert_ch(&cmd, 0, '\"');
 	dstr_cat(&cmd, "\"");
+	for (size_t i = 0; i < inventory.count; ++i)
+		dstr_catf(&cmd, " %" PRIx64, inventory.luids[i]);
 
-	enum_graphics_device_luids(enum_luids, &cmd);
-
-	pp = os_process_pipe_create(cmd.array, "r");
+	auto *pp = os_process_pipe_create(cmd.array, "r");
+	dstr_free(&cmd);
 	if (!pp) {
-		blog(LOG_INFO, "Failed to launch the QSV test process I guess");
-		goto fail;
+		blog(LOG_WARNING, "Failed to launch the QSV test process");
+		return;
 	}
 
 	for (;;) {
@@ -184,59 +196,33 @@ void check_adapters(struct adapter_info *adapters, size_t *adapter_count)
 		if (!len)
 			break;
 
-		dstr_ncat(&caps_str, data, len);
+		// Keep draining even if the bounded INI is invalid.
+		if (caps_str.len + len > 16384 || memchr(data, 0, len))
+			invalid = true;
+		if (!invalid)
+			dstr_ncat(&caps_str, data, len);
 	}
+	const int status = os_process_pipe_destroy(pp);
 
-	if (dstr_is_empty(&caps_str)) {
-		blog(LOG_INFO, "Seems the QSV test subprocess crashed. "
-			       "Better there than here I guess. "
-			       "Let's just skip loading QSV then I suppose.");
-		goto fail;
-	}
-
-	if (config_open_string(&config, caps_str.array) != 0) {
-		blog(LOG_INFO, "Couldn't open QSV configuration string");
+	if (invalid || dstr_is_empty(&caps_str) || config_open_string(&config, caps_str.array) != CONFIG_SUCCESS) {
+		blog(LOG_WARNING, "Invalid QSV probe response (exit %d)", status);
 		goto fail;
 	}
 
 	error = config_get_string(config, "error", "string");
-	if (error) {
-		blog(LOG_INFO, "Error querying QSV support: %s", error);
+	if (error || status != 0) {
+		blog(LOG_WARNING, "Error querying QSV support (exit %d): %s", status, error ? error : "probe failed");
 		goto fail;
 	}
 
 	config_adapter_count = config_num_sections(config);
-
-	if (config_adapter_count < *adapter_count)
-		*adapter_count = config_adapter_count;
-
-	for (size_t i = 0; i < *adapter_count; i++) {
-		char section[16];
-		snprintf(section, sizeof(section), "%d", (int)i);
-
-		struct adapter_info *adapter = &adapters[i];
-		adapter->is_intel = config_get_bool(config, section, "is_intel");
-		adapter->is_dgpu = config_get_bool(config, section, "is_dgpu");
-		adapter->supports_av1 = config_get_bool(config, section, "supports_av1");
-		adapter->supports_hevc = config_get_bool(config, section, "supports_hevc");
+	if (!read_adapters(config, inventory, adapters)) {
+		blog(LOG_WARNING, "Incomplete or ambiguous QSV adapter list");
+		goto fail;
 	}
+	*adapter_count = config_adapter_count;
 
 fail:
 	config_close(config);
 	dstr_free(&caps_str);
-	dstr_free(&cmd);
-	os_process_pipe_destroy(pp);
 }
-
-/* (Lain) Functions currently unused */
-#if 0
-void ClearYUVSurfaceVMem(mfxMemId memId)
-{
-    ClearYUVSurfaceD3D(memId);
-}
-
-void ClearRGBSurfaceVMem(mfxMemId memId)
-{
-    ClearRGBSurfaceD3D(memId);
-}
-#endif

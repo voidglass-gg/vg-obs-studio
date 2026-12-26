@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdio.h>
+#include <stdint.h>
 
 // Most of this file shouldnt be accessed from C.
 #ifdef __cplusplus
@@ -18,6 +19,9 @@ struct adapter_info {
 	bool is_dgpu;
 	bool supports_av1;
 	bool supports_hevc;
+#ifdef _WIN32
+	uint64_t luid; // Current DXGI inventory only, never persisted.
+#endif
 };
 
 #define MAX_ADAPTERS 10
