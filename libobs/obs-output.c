@@ -224,10 +224,10 @@ static void vg_join_interleave(void *param, calldata_t *cd)
 	/* Same capture fence as obs_output_destroy, while the owner is alive.
 	 * No further encoder deliveries can start after this fence. */
 	os_event_wait(out->stopping_event);
-	/* The video task can clear vg_dispatch before dropping its reference.
-	 * Companion MKA posts vg_mux_end_task just BEFORE publishing VG_DONE,
-	 * so the phase alone cannot rule out a live MKA signal callback. */
-	if (!flag_video(out) || os_atomic_load_long(&obs->audio.drain.phase) == VG_DONE)
+	/* Always fence the companion MKA: its EOF can already be in
+	 * signal_stop before DONE. Fence A/V from RENDER onward as well:
+	 * vg_dispatch can clear before the task drops its reference. */
+	if (!flag_video(out) || os_atomic_load_long(&obs->audio.drain.phase) >= VG_RENDER)
 		obs_queue_task(OBS_TASK_DESTROY, vg_interleave_joined, out, true);
 }
 
@@ -1813,14 +1813,14 @@ static void notify_packet_callbacks(struct obs_output *output, struct encoder_pa
 	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
 }
 
-/* Only the Recorder's successful, committed A/V stop may transfer
+/* Only the Recorder's committed A/V stop may transfer
  * dispatch to the existing deferred task queue. The epoch is fixed at
  * output creation; DONE publishes the immutable result and cutoff. */
 static bool vg_finalizing(struct obs_output *out)
 {
 	struct vg_drain *d = &obs->audio.drain;
 	return out->vg_epoch && os_atomic_load_long(&d->phase) == VG_DONE &&
-	       os_atomic_load_long(&d->epoch) == out->vg_epoch && !d->failed &&
+	       os_atomic_load_long(&d->epoch) == out->vg_epoch &&
 	       active(out) && data_active(out) && stopping(out) && !out->active_delay_ns;
 }
 
@@ -2040,9 +2040,9 @@ static inline void send_interleaved(struct obs_output *output)
 		if (output->vg_epoch == os_atomic_load_long(&d->epoch) && phase >= VG_CLOSING &&
 		    front->sys_dts_usec >= (int64_t)(d->cut / 1000)) {
 			VGDX("front", output, phase, front->sys_dts_usec, d->cut, output->interleaved_packets.num, 0, 0, 0, 0);
-			/* DONE can race a callback which entered before EOF. Leave
-			 * the real threshold to the queued owner on success. */
-			if (phase != VG_DONE || (!d->failed && !output->active_delay_ns))
+			/* DONE can race a callback which entered before EOF. Only
+			 * the deferred owner may complete a non-delayed graph. */
+			if (phase != VG_DONE || !output->active_delay_ns)
 				return;
 			size_t sent = 0;
 			for (size_t i = 1; i < output->interleaved_packets.num;) {
@@ -2588,6 +2588,16 @@ static void vg_dispatch_task(void *param)
 
 	VGDX("ixRun", out, out->vg_epoch, 0, 0, 0, 0, 0, 0, 0);
 	vg_enter(out, &lock, true);
+	/* A failed PCM cut or AAC EOF cannot authorize a successful file.
+	 * Claim the terminal delivery even without a video threshold. Use
+	 * the encoder failure contract outside the lock, just like payloads. */
+	if (vg_finalizing(out) && obs->audio.drain.failed) {
+		os_atomic_set_long(&out->vg_dispatch, 2);
+		vg_leave(out, &lock);
+		out->info.encoded_packet(out->context.data, NULL);
+		obs_output_release(out);
+		return;
+	}
 	const size_t budget = vg_finalizing(out) && out->vg_initialized ? count_streamable_frames(out) : 0;
 	VGDX("ixReady", out, budget, out->interleaved_packets.num, out->highest_audio_ts,
 	     out->highest_video_ts[0], out->vg_initialized, 0, 0, 0);

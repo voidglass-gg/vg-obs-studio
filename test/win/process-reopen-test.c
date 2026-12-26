@@ -36,7 +36,7 @@ static uint64_t packet_time(unsigned ordinal, uint64_t stop, uint64_t resume)
 	return start + ordinal * 10000000ULL + (ordinal >= 100 ? stop : 0) + (ordinal >= 200 ? resume : 0);
 }
 
-static void push(unsigned ordinal, uint64_t timestamp)
+static void arrive(unsigned ordinal, uint64_t timestamp, uint64_t delivery)
 {
 	float data[2][480];
 	for (unsigned i = 0; i < 480; i++) {
@@ -47,8 +47,13 @@ static void push(unsigned ordinal, uint64_t timestamp)
 	}
 	struct audio_data packet = {.data = {(uint8_t *)data[0], (uint8_t *)data[1]}, .frames = 480,
 				    .timestamp = timestamp};
-	now = timestamp + 10500000ULL;
+	now = delivery;
 	source_output_audio_data(&item, &packet);
+}
+
+static void push(unsigned ordinal, uint64_t timestamp)
+{
+	arrive(ordinal, timestamp, timestamp + 10500000ULL);
 }
 
 static void setup(bool epoch)
@@ -82,6 +87,7 @@ static int replay(const char *name, uint64_t stop, uint64_t resume, bool epoch, 
 {
 	setup(epoch);
 	unsigned next = 0, missing = 0, jumps = 0, wrong_time = 0, last = 0;
+	const uint64_t first_resume = start + 2000000000ULL + stop + resume;
 	for (unsigned tick = 0; tick < 200; tick++) {
 		struct ts_info ts = {start + tick * 1024000000000ULL / 48000,
 				     start + (tick + 1) * 1024000000000ULL / 48000};
@@ -103,25 +109,28 @@ static int replay(const char *name, uint64_t stop, uint64_t resume, bool epoch, 
 			CHECK(mixed[0][1][i] == -mixed[0][0][i]);
 			unsigned rank = (unsigned)mixed[0][0][i];
 			unsigned dest = tick * 1024 + i;
-			if (tick < 45)
+			const uint64_t actual = start + dest * 1000000000ULL / 48000;
+			if (dest < 48000) {
 				CHECK(rank == dest + 1);
-			if (tick >= 50 && tick < 92)
-				CHECK(!rank);
-			if (tick < 110)
+				continue;
+			}
+			/* The former tick-110 gate skipped the first 249–347 ms
+			 * after reopen. Check silence up to the actual edge and
+			 * require the very first returned rank, not just later steps. */
+			if (!last && !rank && actual < first_resume + tolerance_ns)
 				continue;
 			missing += !rank;
 			if (!rank)
 				continue;
-			jumps += last && rank != last + 1;
+			jumps += rank != (last ? last + 1 : 96001);
 			last = rank;
-			uint64_t actual = start + dest * 1000000000ULL / 48000;
 			uint64_t expected = start + stop + resume + (rank - 1) * 1000000000ULL / 48000;
 			wrong_time += uint64_diff(actual, expected) > tolerance_ns;
 		}
 	}
 	printf("%s epoch=%d missing=%u discontinuities=%u misdated=%u expired=%" PRIu64 " expected=%" PRIu64 "\n",
 	       name, (int)epoch, missing, jumps, wrong_time, item.vg_expired, expected_expired);
-	const bool failed = missing || jumps || wrong_time || item.vg_expired != expected_expired;
+	const bool failed = !last || missing || jumps || wrong_time || item.vg_expired != expected_expired;
 	finish();
 	return failed;
 }
@@ -178,24 +187,29 @@ static void check_jitter(bool epoch)
 	finish();
 }
 
-static void check_retired(unsigned gap)
+static void check_retired(unsigned gap, unsigned ticks)
 {
-	/* Only 480 ranks were present for a 1024-frame mix. A forward step
-	 * covers part of that deficit. The remainder must still be retired. */
+	/* Only 480 ranks were present when the mixer committed these ticks.
+	 * A forward step covers part of that deficit, even above 70 ms. */
 	setup(false);
 	push(0, start);
-	struct ts_info ts = {start, start + 21333333};
-	now = ts.end + 21333333;
-	obs_source_audio_render(&item, 1, 2, 48000, 4096, ts.start, ts.end);
-	pthread_mutex_lock(&item.audio_buf_mutex);
-	discard_audio(&core.audio, &item, 2, 48000, &ts, 1);
-	pthread_mutex_unlock(&item.audio_buf_mutex);
-	CHECK(item.vg_skip == 544);
+	struct ts_info ts = {start, start};
+	for (unsigned i = 1; i <= ticks; ++i) {
+		ts.start = ts.end;
+		ts.end = start + i * 1024ULL * 62500 / 3;
+		now = ts.end + 21333333;
+		obs_source_audio_render(&item, 1, 2, 48000, 4096, ts.start, ts.end);
+		pthread_mutex_lock(&item.audio_buf_mutex);
+		discard_audio(&core.audio, &item, 2, 48000, &ts, 1);
+		pthread_mutex_unlock(&item.audio_buf_mutex);
+	}
+	const unsigned retired = ticks * 1024 - 480;
+	CHECK(item.vg_skip == retired);
 	uint64_t delta = (gap * 1000000000ULL + 47999) / 48000;
-	push(1, start + 10000000 + delta);
-	push(2, start + 20000000 + delta);
-	const unsigned expired = gap < 544 ? 544 - gap : 0;
-	const unsigned empty = gap > 544 ? gap - 544 : 0;
+	arrive(1, start + 10000000 + delta, now + 1);
+	arrive(2, start + 20000000 + delta, now + 10000000);
+	const unsigned expired = gap < retired ? retired - gap : 0;
+	const unsigned empty = gap > retired ? gap - retired : 0;
 	const unsigned count = 960 - expired + empty;
 	CHECK(!item.vg_skip && item.vg_expired == expired);
 	CHECK(item.audio_ts == ts.end);
@@ -218,14 +232,102 @@ static void check_retired(unsigned gap)
 	finish();
 }
 
+static void check_successor(bool epoch)
+{
+	setup(epoch);
+	push(0, start);
+	process_audio_end(&item, NULL);
+	CHECK(item.vg_restart && item.process_tail.sealed);
+	push(1, start + 10000000);
+	CHECK(item.vg_rejected == 480 && item.audio_input_buf[0].size == 480 * sizeof(float));
+	struct ts_info ts = {start, start + 21333333};
+	now = ts.end + 21333333;
+	obs_source_audio_render(&item, 1, 2, 48000, 4096, ts.start, ts.end);
+	for (unsigned i = 0; i < 1024; ++i)
+		CHECK(planes[0][0][i] == (i < 480 ? (float)(i + 1) : 0.f));
+	pthread_mutex_lock(&item.audio_buf_mutex);
+	discard_audio(&core.audio, &item, 2, 48000, &ts, 1);
+	pthread_mutex_unlock(&item.audio_buf_mutex);
+	CHECK(!item.audio_input_buf[0].size);
+	push(2, start + 50000000);
+	CHECK(!item.vg_restart && !item.vg_skip && !item.process_tail.sealed);
+	CHECK(item.audio_ts == start + 50000000 && item.audio_input_buf[0].size == 480 * sizeof(float));
+	finish();
+}
+
+static void check_reserve(bool late)
+{
+	setup(true);
+	struct obs_core_audio *a = &core.audio;
+	struct ts_info ts = {start, start + 21333333};
+	obs_source_t *entry = &item;
+	a->render_order.array = a->root_nodes.array = &entry;
+	a->render_order.num = a->root_nodes.num = 1;
+	deque_push_back(&a->buffered_timestamps, &ts, sizeof(ts));
+	push(0, start);
+	now = ts.end;
+	CHECK(!vg_hold_window(a, ts, 1, 2, 48000)); /* disabled by default */
+	a->vg_reserve.enabled = true;
+	CHECK(!vg_hold_window(a, ts, 2, 2, 48000)); /* track not routed */
+	CHECK(vg_hold_window(a, ts, 1, 2, 48000));
+	CHECK(a->total_buffering_ticks == 1 && item.vg_due == ts.end + 21333333);
+	CHECK(!vg_hold_window(a, ts, 1, 2, 48000));
+	CHECK(a->buffered_timestamps.size == sizeof(ts));
+	const uint64_t arrival = item.vg_due - !late;
+	arrive(1, start + 10000000, arrival);
+	arrive(2, start + 20000000, arrival);
+	now = ts.end + 21333333;
+	obs_source_audio_render(&item, 1, 2, 48000, 4096, ts.start, ts.end);
+	CHECK(!item.audio_pending);
+	for (unsigned i = 0; i < 1024; ++i) {
+		const float expected = late && i >= 480 ? 0.f : (float)(i + 1);
+		CHECK(planes[0][0][i] == expected && planes[0][1][i] == -expected);
+	}
+	pthread_mutex_lock(&item.audio_buf_mutex);
+	discard_audio(a, &item, 2, 48000, &ts, 1);
+	pthread_mutex_unlock(&item.audio_buf_mutex);
+	CHECK(item.vg_expired == (late ? 544 : 0));
+	CHECK(item.audio_input_buf[0].size == 416 * sizeof(float));
+	float tail[416];
+	deque_peek_front(&item.audio_input_buf[0], tail, sizeof(tail));
+	for (unsigned i = 0; i < 416; i++)
+		CHECK(tail[i] == 1025.f + i);
+	deque_free(&a->buffered_timestamps);
+	finish();
+}
+
+static void check_cut_grid(void)
+{
+	/* Independent integer oracle: 3 samples last exactly 62,500 ns.
+	 * Walk all three clock phases, including every possible AAC tail. */
+	for (uint64_t block = 0; block < 3; ++block) {
+		uint64_t base = start + block * 1024 * 62500 / 3;
+		for (unsigned i = 0; i < 1024; ++i) {
+			uint64_t at = start + (block * 1024 + i) * 62500 / 3;
+			CHECK(vg_grid_prefix(start, base, at) == i);
+			CHECK(vg_grid_prefix(start, base, at + 1) == i + 1);
+		}
+	}
+}
+
+void check_interleave(void);
+void check_encoder_eof(void);
+
 int main(void)
 {
+	check_interleave();
+	check_encoder_eof();
+	check_reserve(false);
+	check_reserve(true);
+	check_cut_grid();
+	puts("reserve deadline, retired suffix and 6144 exclusive cut boundaries passed");
 	int failed = 0;
 	printf("rate=48000 tolerance_ns=%" PRIu64 "\n", tolerance_ns);
 	check_smoothing(false, 25000000);
 	check_smoothing(true, 20833);
 	check_smoothing(true, -2000000);
 	for (int epoch = 0; epoch < 2; epoch++) {
+		check_successor(epoch);
 		failed |= replay("steady", 0, 0, epoch, 0);
 		failed |= replay("independent", 5339600, 12818800, epoch, 0);
 		failed |= replay("game", 5849900, 91823400, epoch, 0);
@@ -234,11 +336,14 @@ int main(void)
 	if (!failed) {
 		check_jitter(false);
 		check_jitter(true);
-		check_retired(0);
-		check_retired(48);
-		check_retired(240);
-		check_retired(544);
-		check_retired(592);
+		check_retired(0, 1);
+		check_retired(48, 1);
+		check_retired(240, 1);
+		check_retired(544, 1);
+		check_retired(592, 1);
+		check_retired(3359, 4);
+		check_retired(3360, 4);
+		check_retired(3361, 4);
 	}
 	return failed;
 }
