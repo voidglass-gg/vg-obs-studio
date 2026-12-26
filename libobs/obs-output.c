@@ -254,10 +254,12 @@ obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *se
 		goto fail;
 	if (os_event_init(&output->stopping_event, OS_EVENT_TYPE_MANUAL) != 0)
 		goto fail;
+
+	/* A partially constructed output has no capture thread to signal
+	 * this event. The failure path also goes through obs_output_destroy. */
+	os_event_signal(output->stopping_event);
 	if (!init_output_handlers(output, name, settings, hotkey_data))
 		goto fail;
-
-	os_event_signal(output->stopping_event);
 
 	if (!info) {
 		blog(LOG_ERROR, "Output ID '%s' not found", id);
