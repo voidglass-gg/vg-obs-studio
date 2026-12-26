@@ -224,9 +224,10 @@ static void vg_join_interleave(void *param, calldata_t *cd)
 	/* Same capture fence as obs_output_destroy, while the owner is alive.
 	 * No further encoder deliveries can start after this fence. */
 	os_event_wait(out->stopping_event);
-	/* The task can clear vg_dispatch just before dropping its reference.
-	 * DONE stays published until the controller releases the graph. */
-	if (os_atomic_load_long(&obs->audio.drain.phase) == VG_DONE)
+	/* The video task can clear vg_dispatch before dropping its reference.
+	 * Companion MKA posts vg_mux_end_task just BEFORE publishing VG_DONE,
+	 * so the phase alone cannot rule out a live MKA signal callback. */
+	if (!flag_video(out) || os_atomic_load_long(&obs->audio.drain.phase) == VG_DONE)
 		obs_queue_task(OBS_TASK_DESTROY, vg_interleave_joined, out, true);
 }
 
@@ -290,7 +291,7 @@ obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *se
 
 	if (info)
 		output->context.data = info->create(output->context.settings, output);
-	if (output->vg_epoch && flag_video(output) && flag_audio(output))
+	if (output->vg_epoch && flag_audio(output))
 		proc_handler_add(output->context.procs, "void vg_lab_join_interleave()", vg_join_interleave, output);
 	if (!output->context.data)
 		blog(LOG_ERROR, "Failed to create output '%s'!", name);
