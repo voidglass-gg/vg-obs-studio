@@ -104,7 +104,9 @@ void CleanupHWDevice()
 //
 // Intel Media SDK memory allocator entrypoints....
 //
-mfxStatus _simple_alloc(mfxFrameAllocRequest *request, mfxFrameAllocResponse *response)
+static void free_surfaces(mfxFrameAllocResponse *response);
+
+static mfxStatus allocate_surfaces(mfxFrameAllocRequest *request, mfxFrameAllocResponse *response)
 {
 	HRESULT hRes;
 
@@ -125,12 +127,18 @@ mfxStatus _simple_alloc(mfxFrameAllocRequest *request, mfxFrameAllocResponse *re
 
 	if (DXGI_FORMAT_UNKNOWN == format)
 		return MFX_ERR_UNSUPPORTED;
+	if (!request->NumFrameSuggested)
+		return MFX_ERR_MEMORY_ALLOC;
 
 	// Allocate custom container to keep texture and stage buffers for each surface
 	// Container also stores the intended read and/or write operation.
 	CustomMemId **mids = (CustomMemId **)calloc(request->NumFrameSuggested, sizeof(CustomMemId *));
 	if (!mids)
 		return MFX_ERR_MEMORY_ALLOC;
+	// calloc leaves every not-yet-built slot null. The caller owns even a
+	// partially allocated batch and can release it on any failed D3D call.
+	response->mids = (mfxMemId *)mids;
+	response->NumFrameActual = request->NumFrameSuggested;
 
 	for (int i = 0; i < request->NumFrameSuggested; i++) {
 		mids[i] = (CustomMemId *)calloc(1, sizeof(CustomMemId));
@@ -146,9 +154,6 @@ mfxStatus _simple_alloc(mfxFrameAllocRequest *request, mfxFrameAllocResponse *re
 	// but P8 data (MBData) for MPEG2 encoder should be allocated by CreateTexture2D()
 	if (request->Info.FourCC == MFX_FOURCC_P8) {
 		D3D11_BUFFER_DESC desc = {0};
-
-		if (!request->NumFrameSuggested)
-			return MFX_ERR_MEMORY_ALLOC;
 
 		desc.ByteWidth = request->Info.Width * request->Info.Height;
 		desc.Usage = D3D11_USAGE_STAGING;
@@ -207,7 +212,9 @@ mfxStatus _simple_alloc(mfxFrameAllocRequest *request, mfxFrameAllocResponse *re
 
 		desc.ArraySize = 1;
 		desc.Usage = D3D11_USAGE_STAGING;
-		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ; // | D3D11_CPU_ACCESS_WRITE;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		if (mids[0]->rw & WILL_WRITE)
+			desc.CPUAccessFlags |= D3D11_CPU_ACCESS_WRITE;
 		desc.BindFlags = 0;
 		desc.MiscFlags = 0;
 		//desc.MiscFlags        = D3D11_RESOURCE_MISC_SHARED;
@@ -222,9 +229,6 @@ mfxStatus _simple_alloc(mfxFrameAllocRequest *request, mfxFrameAllocResponse *re
 			mids[i]->memIdStage = pTexture2D;
 		}
 	}
-
-	response->mids = (mfxMemId *)mids;
-	response->NumFrameActual = request->NumFrameSuggested;
 
 	return MFX_ERR_NONE;
 }
@@ -245,18 +249,29 @@ mfxStatus simple_alloc(mfxHDL pthis, mfxFrameAllocRequest *request, mfxFrameAllo
 		*response = allocDecodeResponses[pthis];
 		allocDecodeRefCount[pthis]++;
 	} else {
-		sts = _simple_alloc(request, response);
-
-		if (MFX_ERR_NONE == sts) {
+		mfxFrameAllocResponse batch{};
+		sts = allocate_surfaces(request, &batch);
+		if (sts != MFX_ERR_NONE) {
+			free_surfaces(&batch);
+			return sts;
+		}
+		try {
 			if (MFX_MEMTYPE_EXTERNAL_FRAME & request->Type && MFX_MEMTYPE_FROM_DECODE & request->Type) {
 				// Decode alloc response handling
-				allocDecodeResponses[pthis] = *response;
+				allocDecodeResponses[pthis] = batch;
 				allocDecodeRefCount[pthis]++;
 			} else {
 				// Encode and VPP alloc response handling
-				allocResponses[response->mids] = pthis;
+				allocResponses[batch.mids] = pthis;
 			}
+		} catch (const std::bad_alloc &) {
+			if (MFX_MEMTYPE_EXTERNAL_FRAME & request->Type && MFX_MEMTYPE_FROM_DECODE & request->Type)
+				allocDecodeResponses.erase(pthis);
+			free_surfaces(&batch);
+			return MFX_ERR_MEMORY_ALLOC;
 		}
+		response->mids = batch.mids;
+		response->NumFrameActual = batch.NumFrameActual;
 	}
 
 	return sts;
@@ -283,6 +298,8 @@ mfxStatus simple_lock(mfxHDL pthis, mfxMemId mid, mfxFrameData *ptr)
 		desc.Format = DXGI_FORMAT_P8;
 	} else {
 		pSurface->GetDesc(&desc);
+		if (memId->rw & WILL_WRITE)
+			mapType = (memId->rw & WILL_READ) ? D3D11_MAP_READ_WRITE : D3D11_MAP_WRITE;
 
 		// copy data only in case of user wants to read from stored surface
 		if (memId->rw & WILL_READ)
@@ -332,6 +349,7 @@ mfxStatus simple_lock(mfxHDL pthis, mfxMemId mid, mfxFrameData *ptr)
 		ptr->V = ptr->U + 2;
 		break;
 	default:
+		g_pD3D11Ctx->Unmap(pStage ? pStage : pSurface, 0);
 		return MFX_ERR_LOCK_MEMORY;
 	}
 
@@ -421,7 +439,7 @@ mfxStatus simple_gethdl(mfxHDL pthis, mfxMemId mid, mfxHDL *handle)
 	return MFX_ERR_NONE;
 }
 
-mfxStatus _simple_free(mfxFrameAllocResponse *response)
+static void free_surfaces(mfxFrameAllocResponse *response)
 {
 	if (response->mids) {
 		for (mfxU32 i = 0; i < response->NumFrameActual; i++) {
@@ -440,27 +458,34 @@ mfxStatus _simple_free(mfxFrameAllocResponse *response)
 		}
 		free(response->mids);
 		response->mids = NULL;
+		response->NumFrameActual = 0;
 	}
-
-	return MFX_ERR_NONE;
 }
 
 mfxStatus simple_free(mfxHDL pthis, mfxFrameAllocResponse *response)
 {
 	if (NULL == response)
 		return MFX_ERR_NULL_PTR;
+	if (!response->mids)
+		return MFX_ERR_NONE;
 
-	if (allocResponses.find(response->mids) == allocResponses.end()) {
+	const auto owner = allocResponses.find(response->mids);
+	if (owner == allocResponses.end()) {
 		// Decode free response handling
+		const auto decode = allocDecodeResponses.find(pthis);
+		if (decode == allocDecodeResponses.end() || decode->second.mids != response->mids)
+			return MFX_ERR_INVALID_HANDLE;
 		if (--allocDecodeRefCount[pthis] == 0) {
-			_simple_free(response);
+			free_surfaces(response);
 			allocDecodeResponses.erase(pthis);
 			allocDecodeRefCount.erase(pthis);
 		}
 	} else {
 		// Encode and VPP free response handling
-		allocResponses.erase(response->mids);
-		_simple_free(response);
+		if (owner->second != pthis)
+			return MFX_ERR_INVALID_HANDLE;
+		allocResponses.erase(owner);
+		free_surfaces(response);
 	}
 
 	return MFX_ERR_NONE;
