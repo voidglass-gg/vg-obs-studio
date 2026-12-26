@@ -1437,10 +1437,17 @@ void full_stop(struct obs_encoder *encoder)
 		pthread_mutex_lock(&encoder->outputs_mutex);
 		for (size_t i = 0; i < encoder->outputs.num; i++) {
 			struct obs_output *output = encoder->outputs.array[i];
+			/* The audio drain can already own the terminal callback outside
+			 * interleaved_mutex. A concurrent encoder error must not reset
+			 * its stopping event or enter the same muxer a second time. */
+			if (output->vg_epoch && os_atomic_load_long(&output->vg_dispatch) == 2)
+				continue;
 			obs_output_force_stop(output);
 
 			pthread_mutex_lock(&output->interleaved_mutex);
-			output->info.encoded_packet(output->context.data, NULL);
+			/* The deferred task could also detach during force_stop. */
+			if (!output->vg_epoch || os_atomic_load_long(&output->vg_dispatch) != 2)
+				output->info.encoded_packet(output->context.data, NULL);
 			pthread_mutex_unlock(&output->interleaved_mutex);
 		}
 		pthread_mutex_unlock(&encoder->outputs_mutex);

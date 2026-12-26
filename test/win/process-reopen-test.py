@@ -41,6 +41,7 @@ dispatch = ('vg_after_file_cut', 'vg_file_ready', 'vg_file_send', 'has_higher_op
             'vg_join_interleave')
 (work / 'interleave.inc').write_text(''.join(routine(output, name) for name in dispatch),
                                     encoding='utf-8', newline='\n')
+(work / 'full-stop.inc').write_text(routine(encoder, 'full_stop'), encoding='utf-8', newline='\n')
 (work / 'encoder-eof.inc').write_text(routine(encoder, 'send_audio_frames') + routine(encoder, 'vg_encoder_eof'),
                                      encoding='utf-8', newline='\n')
 headers = [lib, build/'libobs', build/'config', fork/'deps/libcaption', fork/'deps/w32-pthreads', deps, work]

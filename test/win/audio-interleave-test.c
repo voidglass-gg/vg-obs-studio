@@ -44,6 +44,35 @@ static void deliver_interleaved(struct obs_output *out, size_t i, const struct v
 
 #include "interleave.inc"
 
+/* During a deferred terminal delivery the plugin may still be active.
+ * A second encoder error must not reopen the fence or reenter the muxer. */
+static unsigned forces, disconnects;
+static bool detach_on_force;
+static void force(struct obs_output *out)
+{
+	++forces;
+	if (detach_on_force)
+		os_atomic_set_long(&out->vg_dispatch, 2);
+}
+#define obs_output_force_stop(out) force(out)
+#define remove_connection(...) (++disconnects)
+#include "full-stop.inc"
+
+static void concurrent_failure(void)
+{
+	struct obs_encoder encoder = {0};
+	struct obs_output *target = &output;
+	encoder.outputs.array = &target;
+	encoder.outputs.num = 1;
+	CHECK(!pthread_mutex_init(&encoder.outputs_mutex, NULL));
+	CHECK(!pthread_mutex_init(&encoder.callbacks_mutex, NULL));
+	CHECK(!pthread_mutex_init(&output.interleaved_mutex, NULL));
+	full_stop(&encoder);
+	pthread_mutex_destroy(&output.interleaved_mutex);
+	pthread_mutex_destroy(&encoder.callbacks_mutex);
+	pthread_mutex_destroy(&encoder.outputs_mutex);
+}
+
 static void reset(size_t n)
 {
 	memset(&output, 0, sizeof(output));
@@ -106,11 +135,24 @@ void check_interleave(void)
 	d->failed = true;
 	vg_dispatch_task(&output);
 	CHECK(!count && errors == 1 && !output.data_active);
-	vg_dispatch_task(&output);
-	CHECK(errors == 1);
+	CHECK(os_atomic_load_long(&output.vg_dispatch) == 2);
+	/* Model the interval between detaching the terminal and plugin return.
+	 * Also exercise a terminal detached during the forced stop itself. */
+	output.data_active = true;
+	concurrent_failure();
+	CHECK(!forces && errors == 1 && disconnects == 1);
+	output.vg_dispatch = 1;
+	detach_on_force = true;
+	concurrent_failure();
+	CHECK(forces == 1 && errors == 1 && disconnects == 2);
+	detach_on_force = false;
+	reset(0);
+	concurrent_failure();
+	CHECK(forces == 2 && errors == 1 && disconnects == 3);
 	/* Companion EOF can already be queued while the clock is in RENDER. */
+	output.vg_epoch = d->epoch;
 	d->phase = VG_RENDER;
 	vg_join_interleave(&output, NULL);
 	CHECK(joins == 2);
-	puts("MKV track cut, deferred interleave, failed EOF and companion fence passed");
+	puts("MKV track cut, deferred interleave, failed EOF, concurrent failure and companion fence passed");
 }
