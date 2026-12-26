@@ -218,8 +218,11 @@ static void check_retired(unsigned gap)
 	finish();
 }
 
+void check_interleave(void);
+
 int main(void)
 {
+	check_interleave();
 	int failed = 0;
 	printf("rate=48000 tolerance_ns=%" PRIu64 "\n", tolerance_ns);
 	check_smoothing(false, 25000000);

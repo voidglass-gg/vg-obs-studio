@@ -13,6 +13,7 @@ work.mkdir(parents=True)
 lib = fork / 'libobs'
 audio = (lib / 'obs-audio.c').read_text(encoding='utf-8')
 source = (lib / 'obs-source.c').read_text(encoding='utf-8')
+output = (lib / 'obs-output.c').read_text(encoding='utf-8')
 
 
 def section(text, start, end):
@@ -22,6 +23,8 @@ def section(text, start, end):
 def routine(text, name):
     match = re.search(r'^(?:static )?(?:inline )?(?:void|bool|size_t|uint64_t|uint32_t) ' + name +
                       r'\([^;]+?\)\n\{', text, re.M)
+    if not match:
+        raise ValueError(f'Native audio replay could not locate {name}')
     return text[match.start():text.index('\n}', match.end()) + 3]
 
 
@@ -31,11 +34,17 @@ code += routine(source, 'process_audio_source_tick') + routine(source, 'obs_sour
 code += section(audio, 'struct ts_info {', 'static void push_audio_tree(')
 code += section(audio, 'static inline size_t convert_time_to_frames', 'static inline bool audio_buffering_maxed')
 (work / 'reopen.inc').write_text(code, encoding='utf-8', newline='\n')
+dispatch = ('vg_after_file_cut', 'vg_file_ready', 'vg_file_send', 'has_higher_opposing_ts',
+            'count_streamable_frames', 'vg_finalizing', 'vg_next', 'send_interleaved', 'vg_dispatch_task',
+            'vg_join_interleave')
+(work / 'interleave.inc').write_text(''.join(routine(output, name) for name in dispatch),
+                                    encoding='utf-8', newline='\n')
 headers = [lib, build/'libobs', build/'config', fork/'deps/libcaption', fork/'deps/w32-pthreads', deps, work]
 exe = work/'reopen.exe'
 command = ['cl', '/nologo', '/std:c17', '/O2', '/MD', '/utf-8', '/DWIN32', '/D_WINDOWS', '/DNOMINMAX',
            '/DENABLE_HEVC', '/D_CRT_SECURE_NO_WARNINGS', '/Zc:preprocessor', *['/I'+str(p) for p in headers],
-           Path(__file__).with_suffix('.c').resolve(), build/'libobs/RelWithDebInfo/obs.lib',
+           Path(__file__).with_suffix('.c').resolve(), Path(__file__).with_name('audio-interleave-test.c').resolve(),
+           build/'libobs/RelWithDebInfo/obs.lib',
            build/'deps/w32-pthreads/RelWithDebInfo/w32-pthreads.lib', '/Fe:'+str(exe)]
 subprocess.run(command, cwd=work, check=True)
 env = dict(os.environ, PATH=str(runtime)+os.pathsep+os.environ['PATH'])
