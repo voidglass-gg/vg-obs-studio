@@ -27,5 +27,8 @@ target_precompile_headers(
 )
 
 target_link_libraries(libobs-winrt PRIVATE OBS::libobs OBS::COMutils Dwmapi windowsapp)
+if(VOIDGLASS_TEST_FAULTS)
+  target_compile_definitions(libobs-winrt PRIVATE VOIDGLASS_TEST_FAULTS)
+endif()
 
 set_target_properties_obs(libobs-winrt PROPERTIES FOLDER core)

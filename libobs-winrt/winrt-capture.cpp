@@ -81,7 +81,9 @@ struct window_close_policy {
 		// not a bound on OS RPC; neither call runs on graphics/control.
 		if (value.witness) {
 			value.witness->Enter(wgc::CloseStep::Worker);
+#ifdef VOIDGLASS_TEST_FAULTS
 			close_delay.BeforeClose(*value.witness, [](uint32_t ms) noexcept { Sleep(ms); });
+#endif
 		}
 		close_capture_resource(value.pool, value.witness);
 		close_capture_resource(value.session, value.witness, wgc::CloseStep::SessionClose,
@@ -1032,9 +1034,11 @@ extern "C" EXPORT void winrt_capture_thread_start()
 	if (observe)
 		for (auto &entry : close_observations)
 			entry.Reset();
+#ifdef VOIDGLASS_TEST_FAULTS
 	char ticket[11]{};
 	const DWORD length = observe ? GetEnvironmentVariableA("VOIDGLASS_WGC_CLOSE_DELAY_TICKET", ticket, sizeof(ticket)) : 0;
 	close_delay.Arm(observe, std::string_view(ticket, length < sizeof(ticket) ? length : 0));
+#endif
 	observe_closes.store(observe);
 	if (!window_closes.Start())
 		blog(LOG_ERROR, "WGC Close worker unavailable; new FreeThreaded Window captures will be refused");
