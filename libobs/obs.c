@@ -34,11 +34,22 @@
 
 EXPORT bool vg_watch_video_pipe(os_process_pipe_t *pipe, const struct obs_output *output)
 {
-	if (!output->vg_epoch)
-		return true;
+	return !output->vg_epoch || vg_watch_mux_pipe(pipe, output, NULL);
+}
+
+EXPORT bool vg_watch_mux_pipe(os_process_pipe_t *pipe, const struct obs_output *output, volatile long *receipt)
+{
+	if (!vg_watch_attach(pipe, output->vg_epoch, output, receipt))
+		return false;
 	struct vg_drain *d = &obs->audio.drain;
-	return output->vg_epoch == os_atomic_load_long(&d->epoch) &&
-	       os_atomic_load_long(&d->phase) == VG_OPEN && vg_watch_attach(pipe, output->vg_epoch);
+	return !output->vg_epoch ||
+	       (output->vg_epoch == os_atomic_load_long(&d->epoch) && os_atomic_load_long(&d->phase) == VG_OPEN);
+}
+
+static void vg_mux_health(void *data, calldata_t *cd)
+{
+	UNUSED_PARAMETER(data);
+	calldata_set_bool(cd, "uncertain", vg_watch_uncertain());
 }
 #endif
 
@@ -1156,6 +1167,9 @@ static inline bool obs_init_handlers(void)
 	obs->procs = proc_handler_create();
 	if (!obs->procs)
 		return false;
+#ifdef _WIN32
+	proc_handler_add(obs->procs, "void vg_mux_health(out bool uncertain)", vg_mux_health, NULL);
+#endif
 
 	return signal_handler_add_array(obs->signals, obs_signals);
 }

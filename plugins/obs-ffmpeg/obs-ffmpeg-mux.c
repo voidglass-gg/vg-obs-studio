@@ -120,7 +120,10 @@ static bool terminal_line(struct ffmpeg_muxer *stream, const char *line, bool co
 		stream->terminal_fenced = true;
 		/* The helper can cancel the grant under this same mutex while the
 		 * receipt is still in the pipe. A cancelled receipt stays invalid. */
-		DWORD lock = WaitForSingleObject(stream->terminal_commit, INFINITE);
+		DWORD lock;
+		do {
+			lock = WaitForSingleObject(stream->terminal_commit, 100);
+		} while (lock == WAIT_TIMEOUT && InterlockedCompareExchange(&stream->receipt_gate, 0, 0) != -1);
 		const bool owned = lock == WAIT_OBJECT_0 || lock == WAIT_ABANDONED;
 		struct vg_terminal t;
 		uint8_t scope[40];
@@ -132,10 +135,16 @@ static bool terminal_line(struct ffmpeg_muxer *stream, const char *line, bool co
 			valid = os_atomic_load_bool(&stream->terminal_for_stop) &&
 				t.packets == stream->association_packets && dstr_is_empty(&stream->helper_error) &&
 				WaitForSingleObject(stream->file_opened_event, 0) == WAIT_OBJECT_0;
+		/* Once selected for termination, never grant a buffered receipt.
+		 * Conversely, preserve the helper's byte guards through a live
+		 * registry transaction, including its acknowledgement. */
+		const bool granted = InterlockedCompareExchange(&stream->receipt_gate, 1, 0) == 0;
+		valid = valid && granted;
 		stream->terminal_media_ok = valid && t.media_state == VG_MEDIA_FINALIZED;
 		if (stream->terminal_observer)
 			stream->terminal_observer(stream->packet_observer_data, valid ? stream->terminal_text : NULL);
 		SetEvent(stream->terminal_ack);
+		if (granted) InterlockedExchange(&stream->receipt_gate, 0);
 		if (owned) ReleaseMutex(stream->terminal_commit);
 		return true;
 	}
@@ -825,8 +834,8 @@ void start_pipe(struct ffmpeg_muxer *stream, const char *path)
 	dstr_copy(&stream->path, path);
 	stream->pipe = os_process_pipe_create2(args, "w");
 #ifdef _WIN32
-	if (stream->pipe && stream->file_opened_event && !stream->audio_only &&
-	    !vg_watch_video_pipe(stream->pipe, stream->output)) {
+	if (stream->pipe && stream->file_opened_event &&
+	    !vg_watch_mux_pipe(stream->pipe, stream->output, &stream->receipt_gate)) {
 		os_process_pipe_close_input(stream->pipe);
 		os_process_pipe_destroy(stream->pipe);
 		stream->pipe = NULL;
