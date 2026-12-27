@@ -839,8 +839,11 @@ static inline void video_sleep(struct obs_core_video *video, uint64_t *p_time, u
 		*p_time = cur_time + interval_ns * count;
 	}
 
-	video->total_frames += count;
-	video->lagged_frames += count - 1;
+	/* Only the graphics thread advances these. Wrap each half independently. */
+	struct obs_render_counts counts = obs_render_load(&video->render_counts);
+	counts.total += (uint32_t)count;
+	counts.lagged += (uint32_t)(count - 1);
+	obs_render_store(&video->render_counts, counts);
 
 	vframe_info.timestamp = cur_time;
 	vframe_info.count = count;

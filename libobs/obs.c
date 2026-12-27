@@ -3193,12 +3193,12 @@ void obs_remove_main_rendered_callback(void (*rendered)(void *param), void *para
 
 uint32_t obs_get_total_frames(void)
 {
-	return obs->video.total_frames;
+	return obs_render_load(&obs->video.render_counts).total;
 }
 
 uint32_t obs_get_lagged_frames(void)
 {
-	return obs->video.lagged_frames;
+	return obs_render_load(&obs->video.render_counts).lagged;
 }
 
 struct obs_core_video_mix *get_mix_for_video(video_t *v)

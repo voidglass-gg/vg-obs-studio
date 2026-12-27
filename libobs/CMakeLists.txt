@@ -62,6 +62,7 @@ target_sources(
     obs-output.h
     obs-properties.c
     obs-properties.h
+    obs-render-counters.h
     obs-scene.c
     obs-scene.h
     obs-service.c

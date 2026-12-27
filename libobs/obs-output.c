@@ -413,11 +413,6 @@ bool obs_output_actual_start(obs_output_t *output)
 	if (output->context.data)
 		success = output->info.start(output->context.data);
 
-	if (success) {
-		output->starting_drawn_count = obs->video.total_frames;
-		output->starting_lagged_count = obs->video.lagged_frames;
-	}
-
 	if (os_atomic_load_long(&output->delay_restart_refs))
 		os_atomic_dec_long(&output->delay_restart_refs);
 
@@ -466,10 +461,10 @@ static inline bool data_active(struct obs_output *output)
 
 static void log_frame_info(struct obs_output *output)
 {
-	struct obs_core_video *video = &obs->video;
-
-	uint32_t drawn = video->total_frames - output->starting_drawn_count;
-	uint32_t lagged = video->lagged_frames - output->starting_lagged_count;
+	const struct obs_render_counts start = obs_render_load(&output->starting_render_counts);
+	const struct obs_render_counts end = obs_render_load(&obs->video.render_counts);
+	uint32_t drawn = end.total - start.total;
+	uint32_t lagged = end.lagged - start.lagged;
 
 	int dropped = obs_output_get_frames_dropped(output);
 	int total = output->total_frames;
@@ -3104,6 +3099,7 @@ static bool begin_delayed_capture(obs_output_t *output)
 
 	pthread_mutex_lock(&output->interleaved_mutex);
 	reset_packet_data(output);
+	obs_render_store(&output->starting_render_counts, obs_render_load(&obs->video.render_counts));
 	os_atomic_set_bool(&output->delay_capturing, true);
 	pthread_mutex_unlock(&output->interleaved_mutex);
 
@@ -3221,6 +3217,8 @@ bool obs_output_begin_data_capture(obs_output_t *output, uint32_t flags)
 	if (flag_video(output) && flag_audio(output))
 		pair_encoders(output);
 
+	/* A synchronous start callback can trigger a stop before info.start returns. */
+	obs_render_store(&output->starting_render_counts, obs_render_load(&obs->video.render_counts));
 	os_atomic_set_bool(&output->data_active, true);
 	hook_data_capture(output);
 
