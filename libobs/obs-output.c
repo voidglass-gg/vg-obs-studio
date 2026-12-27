@@ -27,6 +27,10 @@
 #define VGDX_CAPACITY 65536
 #include "obs-vg-trace.h"
 #include "util/vg-startup.h"
+#ifdef _WIN32
+#define VG_PIPE_INTERNAL
+#include "util/vg-pipe-watch.h"
+#endif
 
 #include "obs-av1.h"
 #include "obs-video-resume.h"
@@ -532,6 +536,12 @@ void obs_output_actual_stop(obs_output_t *output, bool force, uint64_t ts)
 	bool call_stop = true;
 	bool was_reconnecting = false;
 
+#ifdef _WIN32
+	/* Includes forced stop and destruction. Arm before unpause can
+	 * contend with an encoder blocked in a synchronous pipe write. */
+	if (vg_file_capture(output))
+		vg_watch_stop(output);
+#endif
 	if (stopping(output) && !force)
 		return;
 
