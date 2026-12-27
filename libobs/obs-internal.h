@@ -1351,6 +1351,10 @@ struct obs_output {
 	char *last_error_message;
 
 	float audio_data[MAX_AUDIO_CHANNELS][AUDIO_OUTPUT_FRAMES];
+
+	/* Recorder files only. Serializes stop requests with end of capture. */
+	bool vg_exclusive_file;
+	pthread_mutex_t vg_stop_mutex;
 };
 
 static inline void do_output_signal(struct obs_output *output, const char *signal)

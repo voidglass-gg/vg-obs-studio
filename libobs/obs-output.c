@@ -54,6 +54,11 @@ static inline bool stopping(const struct obs_output *output)
 	return os_event_try(output->stopping_event) == EAGAIN;
 }
 
+static inline bool vg_file_capture(const struct obs_output *output)
+{
+	return output->vg_exclusive_file && !output->delay_sec;
+}
+
 static inline bool delay_active(const struct obs_output *output)
 {
 	return os_atomic_load_bool(&output->delay_active);
@@ -238,13 +243,21 @@ obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *se
 	int ret;
 
 	output = bzalloc(sizeof(struct obs_output));
-	if (strcmp(id, "ffmpeg_muxer") == 0 || strcmp(id, "voidglass_mka_muxer") == 0)
+	if (strcmp(id, "ffmpeg_muxer") == 0 || strcmp(id, "voidglass_mka_muxer") == 0) {
 		output->vg_epoch = os_atomic_load_long(&obs->audio.drain.epoch);
+#ifdef _WIN32
+		output->vg_exclusive_file = strcmp(id, "voidglass_mka_muxer") == 0 ||
+					    (settings && obs_data_get_bool(settings, "voidglass_exclusive"));
+#endif
+	}
+	pthread_mutex_init_value(&output->vg_stop_mutex);
 	pthread_mutex_init_value(&output->interleaved_mutex);
 	pthread_mutex_init_value(&output->delay_mutex);
 	pthread_mutex_init_value(&output->pause.mutex);
 	pthread_mutex_init_value(&output->pkt_callbacks_mutex);
 
+	if (output->vg_exclusive_file && pthread_mutex_init(&output->vg_stop_mutex, NULL) != 0)
+		goto fail;
 	if (pthread_mutex_init(&output->interleaved_mutex, NULL) != 0)
 		goto fail;
 	if (pthread_mutex_init(&output->delay_mutex, NULL) != 0)
@@ -379,6 +392,8 @@ void obs_output_destroy(obs_output_t *output)
 		clear_raw_audio_buffers(output);
 
 		os_event_destroy(output->stopping_event);
+		if (output->vg_exclusive_file)
+			pthread_mutex_destroy(&output->vg_stop_mutex);
 		pthread_mutex_destroy(&output->pause.mutex);
 		pthread_mutex_destroy(&output->interleaved_mutex);
 		pthread_mutex_destroy(&output->delay_mutex);
@@ -522,7 +537,20 @@ void obs_output_actual_stop(obs_output_t *output, bool force, uint64_t ts)
 
 	obs_output_pause(output, false);
 
-	os_event_reset(output->stopping_event);
+	if (vg_file_capture(output)) {
+		/* A pipe failure may have completed during "stopping" or unpause.
+		 * Only a live capture can owe us another signal. The terminal
+		 * claimant clears data_active under this same lock before teardown. */
+		pthread_mutex_lock(&output->vg_stop_mutex);
+		bool claimed = active(output) && data_active(output) && (force || !stopping(output));
+		if (claimed)
+			os_event_reset(output->stopping_event);
+		pthread_mutex_unlock(&output->vg_stop_mutex);
+		if (!claimed)
+			return;
+	} else {
+		os_event_reset(output->stopping_event);
+	}
 
 	was_reconnecting = reconnecting(output) && !delay_active(output);
 	if (reconnecting(output)) {
@@ -610,7 +638,8 @@ void obs_output_force_stop(obs_output_t *output)
 		return;
 
 	if (!stopping(output)) {
-		output->stop_code = 0;
+		if (!vg_file_capture(output))
+			output->stop_code = 0;
 		do_output_signal(output, "stopping");
 	}
 	obs_output_actual_stop(output, true, 0);
@@ -3198,6 +3227,8 @@ static void calculate_batch_size(struct obs_output *output)
 	da_free(intervals);
 }
 
+static void finish_data_capture(obs_output_t *output, bool signal);
+
 bool obs_output_begin_data_capture(obs_output_t *output, uint32_t flags)
 {
 	UNUSED_PARAMETER(flags);
@@ -3230,7 +3261,20 @@ bool obs_output_begin_data_capture(obs_output_t *output, uint32_t flags)
 		obs_service_activate(output->service);
 
 	do_output_signal(output, "activate");
-	os_atomic_set_bool(&output->active, true);
+	if (vg_file_capture(output)) {
+		/* A first audio delivery can fail inside hook_data_capture. Finish
+		 * attaching the encoders before starting their teardown. */
+		pthread_mutex_lock(&output->vg_stop_mutex);
+		os_atomic_set_bool(&output->active, true);
+		bool failed = !data_active(output);
+		pthread_mutex_unlock(&output->vg_stop_mutex);
+		if (failed) {
+			finish_data_capture(output, true);
+			return true;
+		}
+	} else {
+		os_atomic_set_bool(&output->active, true);
+	}
 
 	if (reconnecting(output)) {
 		signal_reconnect_success(output);
@@ -3314,10 +3358,27 @@ static void *end_data_capture_thread(void *data)
 	return NULL;
 }
 
+/* The first terminal callback owns the code, the stop signal and the
+ * capture thread. Never hold vg_stop_mutex across callbacks, I/O or joins. */
+static void vg_end_file_capture(obs_output_t *output, int code)
+{
+	pthread_mutex_lock(&output->vg_stop_mutex);
+	if (!data_active(output)) {
+		pthread_mutex_unlock(&output->vg_stop_mutex);
+		return;
+	}
+	os_event_reset(output->stopping_event);
+	output->stop_code = code;
+	os_atomic_set_bool(&output->data_active, false);
+	bool activated = active(output);
+	pthread_mutex_unlock(&output->vg_stop_mutex);
+
+	if (activated)
+		finish_data_capture(output, true);
+}
+
 static void obs_output_end_data_capture_internal(obs_output_t *output, bool signal)
 {
-	int ret;
-
 	if (!obs_output_valid(output, "obs_output_end_data_capture"))
 		return;
 
@@ -3342,6 +3403,12 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 	}
 
 	os_atomic_set_bool(&output->data_active, false);
+	finish_data_capture(output, signal);
+}
+
+static void finish_data_capture(obs_output_t *output, bool signal)
+{
+	int ret;
 
 	if (flag_video(output))
 		log_frame_info(output);
@@ -3367,7 +3434,10 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 
 void obs_output_end_data_capture(obs_output_t *output)
 {
-	obs_output_end_data_capture_internal(output, true);
+	if (output && vg_file_capture(output))
+		vg_end_file_capture(output, OBS_OUTPUT_SUCCESS);
+	else
+		obs_output_end_data_capture_internal(output, true);
 }
 
 static void *reconnect_thread(void *param)
@@ -3462,6 +3532,11 @@ void obs_output_signal_stop(obs_output_t *output, int code)
 {
 	if (!obs_output_valid(output, "obs_output_signal_stop"))
 		return;
+
+	if (vg_file_capture(output)) {
+		vg_end_file_capture(output, code);
+		return;
+	}
 
 	output->stop_code = code;
 
