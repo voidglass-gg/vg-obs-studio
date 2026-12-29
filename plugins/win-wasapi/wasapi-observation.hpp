@@ -51,7 +51,7 @@ struct WasapiObservation {
 			    data.samples_per_sec != 48000 || (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR))
 				edges->invalid = true;
 			else
-				edges->Observe(data.data[0], count, frames, nonzero, nonzero_ns);
+				edges->Observe(data.data[0], count, frames, nonzero, nonzero_ns, timestamp);
 		}
 		frames += count;
 	}
@@ -83,6 +83,15 @@ struct WasapiObservation {
 				     source, generation, pid, creation, i, e.ns, e.frame, e.offset, e.packet_frames,
 				     e.fingerprint_frames, e.hash, e.previous_frames, e.previous_hash,
 				     int(s.active && i + 1 == s.count));
+				const auto &anchors = s.anchors[i];
+				for (uint32_t j = 0; j < anchors.size; ++j) {
+					const auto &a = anchors.OldestFirst(j);
+					blog(LOG_INFO,
+					     "[VGWASAPI.anchor] source=\"%s\" generation=%" PRIu64 " pid=%lu creation=%" PRIu64
+					     " edge=%u firstNs=%" PRIu64 " firstFrame=%" PRIu64 " frames=%u hash=%u",
+					     source, generation, pid, creation, i, a.first_ns, a.first_frame, a.frames,
+					     a.hash);
+				}
 			}
 		}
 		if (!pid && !creation && clock.packets) {
