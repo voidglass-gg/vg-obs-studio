@@ -78,9 +78,11 @@ struct WasapiObservation {
 				blog(LOG_INFO,
 				     "[VGWASAPI.edge] source=\"%s\" generation=%" PRIu64 " pid=%lu creation=%" PRIu64
 				     " edge=%u nonzeroNs=%" PRIu64 " nonzeroFrame=%" PRIu64
-				     " offset=%u packetFrames=%u fingerprintFrames=%u fnv1a32=%u terminal=%d",
+				     " offset=%u packetFrames=%u fingerprintFrames=%u fnv1a32=%u"
+				     " previousFrames=%u previousHash=%u terminal=%d",
 				     source, generation, pid, creation, i, e.ns, e.frame, e.offset, e.packet_frames,
-				     e.fingerprint_frames, e.hash, int(s.active && i + 1 == s.count));
+				     e.fingerprint_frames, e.hash, e.previous_frames, e.previous_hash,
+				     int(s.active && i + 1 == s.count));
 			}
 		}
 		if (!pid && !creation && clock.packets) {

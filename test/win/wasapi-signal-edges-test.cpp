@@ -45,8 +45,16 @@ int main()
 			return 7;
 	}
 	WasapiSignalEdges s;
+	s.Observe(at(0), 480, 0, 480, 10);
+	s.Observe(at(480), 480, 480, 960, 20);
+	if (s.edges[0].previous_frames != 480 || s.edges[0].previous_hash != 3132947474u ||
+	    s.edges[0].hash != 2658351557u)
+		return 9;
+	s.Observe(at(960), 540, 960, 1457, 30);
+	if (s.edges[0].previous_frames != 0)
+		return 10;
 	s.Observe(nullptr, 480, 0, 0, 0);
-	if (!s.invalid || s.count)
+	if (!s.invalid || s.count != 1)
 		return 8;
 	std::puts("PASS 479 stereo splits, short history, partial end, silence, restart, terminal and overflow");
 	return 0;

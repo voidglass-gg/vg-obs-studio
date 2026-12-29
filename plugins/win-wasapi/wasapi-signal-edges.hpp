@@ -14,6 +14,7 @@ struct WasapiSignalEdges {
 	struct Edge {
 		uint64_t ns, frame;
 		uint32_t offset, packet_frames, fingerprint_frames, hash;
+		uint32_t previous_hash, previous_frames;
 	};
 	Edge edges[capacity]{};
 	uint64_t count = 0;
@@ -35,7 +36,10 @@ struct WasapiSignalEdges {
 			if (count <= capacity) {
 				const uint32_t end = uint32_t(nonzero - before);
 				Edge &e = edges[count - 1];
-				e = {ns, nonzero, end - 1, n, 0, 0};
+				// Process clients can close a packet apart. Keep the
+				// preceding complete window only if ranks are adjacent.
+				const bool adjacent = e.fingerprint_frames == window && nonzero == e.frame + window;
+				e = {ns, nonzero, end - 1, n, 0, 0, adjacent ? e.hash : 0, adjacent ? window : 0};
 				const uint32_t prior = end < window ? window - end : 0;
 				if (prior <= buffered) {
 					const auto h = Update(2166136261u, history + (buffered - prior) * stride, prior);
