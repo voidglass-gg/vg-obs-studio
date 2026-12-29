@@ -17,6 +17,7 @@
 #include <cinttypes>
 #include <mutex>
 #include <memory>
+#include <new>
 
 #include <audioclientactivationparams.h>
 #include <avrt.h>
@@ -888,6 +889,13 @@ void WASAPISource::Initialize()
 	VGDX(obs_source_get_name(source), source, process_id, capture_generation, 0, 0, 0, 0, 0, 0);
 	submitted_process_pcm = false;
 	observation = {};
+	wchar_t witness[2]{};
+	if (observe_pcm && processTarget &&
+	    GetEnvironmentVariableW(L"VOIDGLASS_STRESS_PCM_WITNESS", witness, 2) == 1 && witness[0] == L'1') {
+		observation.edges.reset(new (std::nothrow) WasapiSignalEdges);
+		if (!observation.edges)
+			blog(LOG_WARNING, "WASAPI: fixture signal witness unavailable");
+	}
 	observedFrames.store(0);
 
 	client = std::move(temp_client);

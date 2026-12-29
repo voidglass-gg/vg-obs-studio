@@ -1,12 +1,15 @@
 #pragma once
 
 #include <cinttypes>
+#include <memory>
 #include "wasapi-clock-observation.hpp"
+#include "wasapi-signal-edges.hpp"
 
 // Qualification-only counters. Timestamps refer to the submitted stream,
 // position and qpc100ns to the first sample in the last WASAPI packet.
 struct WasapiObservation {
 	WasapiClockObservation clock;
+	std::unique_ptr<WasapiSignalEdges> edges;
 	uint64_t packets = 0, frames = 0, silent = 0, discontinuities = 0, errors = 0;
 	uint64_t position = 0, qpc = 0, timestamp = 0, last = 0, nonzero = 0, nonzero_ns = 0;
 	uint32_t flags = 0, count = 0;
@@ -43,6 +46,13 @@ struct WasapiObservation {
 				}
 			}
 		}
+		if (edges) {
+			if (data.format != AUDIO_FORMAT_FLOAT || data.speakers != SPEAKERS_STEREO ||
+			    data.samples_per_sec != 48000 || (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR))
+				edges->invalid = true;
+			else
+				edges->Observe(data.data[0], count, frames, nonzero, nonzero_ns);
+		}
 		frames += count;
 	}
 
@@ -56,6 +66,23 @@ struct WasapiObservation {
 		     " silentPackets=%" PRIu64 " timestampErrors=%" PRIu64,
 		     source, generation, pid, creation, packets, frames, rate, position, qpc, flags, count, timestamp,
 		     last, nonzero, nonzero_ns, discontinuities, silent, errors);
+		if (edges && pid && creation) {
+			const auto &s = *edges;
+			blog(LOG_INFO,
+			     "[VGWASAPI.edges] source=\"%s\" generation=%" PRIu64 " pid=%lu creation=%" PRIu64
+			     " count=%" PRIu64 " capacity=%u overflow=%d invalid=%d",
+			     source, generation, pid, creation, s.count, s.capacity, int(s.count > s.capacity),
+			     int(s.invalid));
+			for (uint32_t i = 0; i < s.count && i < s.capacity; ++i) {
+				const auto &e = s.edges[i];
+				blog(LOG_INFO,
+				     "[VGWASAPI.edge] source=\"%s\" generation=%" PRIu64 " pid=%lu creation=%" PRIu64
+				     " edge=%u nonzeroNs=%" PRIu64 " nonzeroFrame=%" PRIu64
+				     " offset=%u packetFrames=%u fingerprintFrames=%u fnv1a32=%u terminal=%d",
+				     source, generation, pid, creation, i, e.ns, e.frame, e.offset, e.packet_frames,
+				     e.fingerprint_frames, e.hash, int(s.active && i + 1 == s.count));
+			}
+		}
 		if (!pid && !creation && clock.packets) {
 			blog(LOG_INFO,
 			     "[VGWASAPI.clock] source=\"%s\" generation=%" PRIu64 " packets=%" PRIu64
