@@ -112,8 +112,6 @@ static uint64_t close_tick() noexcept
 // boundaries. This runs outside graphics and queue locks, never on the worker.
 static void report_window_closes(const char *phase, uint64_t drain_qpc) noexcept
 {
-	if (!observe_closes.load())
-		return;
 	LARGE_INTEGER hz{};
 	QueryPerformanceFrequency(&hz);
 	for (size_t i = 0; i < close_observations.size(); ++i) {
@@ -384,9 +382,10 @@ void winrt_capture::close_window_capture(wgc::CloseOrigin origin) noexcept
 	texture_width = texture_height = 0;
 	const auto retiring = generation++;
 	if (close_lease) {
-		auto *witness = observe_closes.load() ? &close_observations[close_lease.index] : nullptr;
-		if (witness)
-			witness->Begin(close_lease.ticket, retiring, close_tick, origin);
+		// A loss can occupy the worker long before STOP. Retain the last
+		// retirement per slot even when verbose diagnostics are disabled.
+		auto *witness = &close_observations[close_lease.index];
+		witness->Begin(close_lease.ticket, retiring, close_tick, origin);
 		window_closes.Retire(close_lease, [&](window_close_bundle &owned) noexcept {
 			owned.witness = witness;
 			owned.pool = std::move(frame_pool);
@@ -1031,9 +1030,8 @@ extern "C" EXPORT void winrt_capture_thread_start()
 	char enabled[2]{};
 	const bool observe = GetEnvironmentVariableA("VOIDGLASS_WGC_CLOSE_WITNESS", enabled, sizeof(enabled)) == 1 &&
 			     enabled[0] == '1';
-	if (observe)
-		for (auto &entry : close_observations)
-			entry.Reset();
+	for (auto &entry : close_observations)
+		entry.Reset();
 #ifdef VOIDGLASS_TEST_FAULTS
 	char ticket[11]{};
 	const DWORD length = observe ? GetEnvironmentVariableA("VOIDGLASS_WGC_CLOSE_DELAY_TICKET", ticket, sizeof(ticket)) : 0;
@@ -1062,16 +1060,18 @@ extern "C" EXPORT void winrt_capture_thread_stop()
 	// obs-video invokes this OUTSIDE graphics, before dispatcher/COM teardown
 	// and before closing its module handle. Join the worker before releasing
 	// the final capture items on the dispatcher that created them.
-	const auto drain_qpc = observe_closes.load() ? close_tick() : 0;
+	const auto drain_qpc = close_tick();
 	const bool within_warning_threshold = window_closes.StopAndJoin(std::chrono::seconds(5), [drain_qpc] {
-		report_window_closes("waiting", drain_qpc);
 		const auto pending = window_closes.Snapshot();
-		blog(LOG_WARNING, "WGC Close drain INCOMPLETE: still waiting for owned drain after5000ms (live=%zu pending=%zu closing=%zu); retaining join and module lifetime",
-		     pending.live, pending.pending, pending.closing);
+		blog(LOG_WARNING, "WGC Close drain INCOMPLETE: still waiting for owned drain after5000ms (live=%zu pending=%zu closing=%zu); retaining join and module lifetime; closingTicket=%" PRIu64,
+		     pending.live, pending.pending, pending.closing, pending.closing_ticket);
+		// Step samples can advance after the queue snapshot. Match by ticket.
+		report_window_closes("waiting", drain_qpc);
 	});
 	if (!within_warning_threshold)
 		blog(LOG_INFO, "WGC Close drain completed; worker joined after warning threshold");
-	report_window_closes("joined", drain_qpc);
+	if (!within_warning_threshold || observe_closes.load())
+		report_window_closes("joined", drain_qpc);
 	collect_window_items(nullptr, 0.0f);
 	if (observe_closes.load())
 		blog(LOG_INFO, "[VGWGC.drain] phase=collected sampleQpc=%" PRIu64 " delayTicket=%" PRIu64 " applied=%d",

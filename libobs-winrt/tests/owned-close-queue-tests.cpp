@@ -584,7 +584,8 @@ static void TwoTicketDrain(Step blocked, bool service_before_join = false, bool 
 		warning = true;
 		consistent = !counts.live && counts.pending == 1 && counts.closing == 1 &&
 			     first.witness.TryRead(a) && next.witness.TryRead(b) &&
-			     a.ticket == 1 && a.generation == 9 && a.origin == wgc::CloseOrigin::Free &&
+			     a.ticket == counts.closing_ticket && a.ticket == 1 && a.generation == 9 &&
+			     a.origin == wgc::CloseOrigin::Free &&
 			     b.ticket == 2 && b.generation == 10 && b.origin == wgc::CloseOrigin::ThreadStop &&
 			     a.step == blocked && b.step == Step::Retire && !a.ticks.back() && !b.ticks.back();
 		alert.set_value();
@@ -597,6 +598,8 @@ static void TwoTicketDrain(Step blocked, bool service_before_join = false, bool 
 	Witness::Snapshot a, b;
 	Check(ready && !initial.live && initial.pending == 1 && initial.closing == 1,
 	      "One ticket executing, one pending and no live generation before StopAndJoin");
+	Check(initial.closing_ticket == 1 && queue.Snapshot().closing_ticket == 0,
+	      "The active ticket excludes queued and previously completed retirements");
 	Check(service_before_join ? serviced && timely && !warning && !first.callback_pending
 				  : observed && !timely && warning && consistent,
 	      "Warning sees both tickets or prior dispatch allows normal drain");

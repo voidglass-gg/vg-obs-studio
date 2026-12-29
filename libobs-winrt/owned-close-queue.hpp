@@ -116,7 +116,11 @@ public:
 		}
 		explicit operator bool() const noexcept { return index != Capacity; }
 	};
-	struct Counts { size_t live = 0, pending = 0, closing = 0; bool running = false; };
+	struct Counts {
+		size_t live = 0, pending = 0, closing = 0;
+		bool running = false;
+		uint64_t closing_ticket = 0; // Single consumer. Zero when no Close is in flight.
+	};
 	explicit OwnedCloseQueue(Policy policy = {}) : policy_(std::move(policy)) {}
 	OwnedCloseQueue(const OwnedCloseQueue &) = delete;
 	OwnedCloseQueue &operator=(const OwnedCloseQueue &) = delete;
@@ -187,7 +191,10 @@ public:
 		for (const auto &slot : slots_) {
 			counts.live += slot.state == State::Live;
 			counts.pending += slot.state == State::Pending;
-			counts.closing += slot.state == State::Closing;
+			if (slot.state == State::Closing) {
+				++counts.closing;
+				counts.closing_ticket = slot.ticket;
+			}
 		}
 		return counts;
 	}
