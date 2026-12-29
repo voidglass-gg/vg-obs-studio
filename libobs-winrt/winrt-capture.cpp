@@ -146,6 +146,7 @@ static thread_local bool window_capture_owner = false;
 
 static void collect_window_items(void *, float)
 {
+	window_closes.OwnerTick();
 	window_closes.CollectOwnerReferences();
 }
 
@@ -386,6 +387,11 @@ void winrt_capture::close_window_capture(wgc::CloseOrigin origin) noexcept
 		// retirement per slot even when verbose diagnostics are disabled.
 		auto *witness = &close_observations[close_lease.index];
 		witness->Begin(close_lease.ticket, retiring, close_tick, origin);
+		// wc_tick can observe a lost target just before the graphics loop
+		// dispatches window notifications. Do not start a competing Close
+		// in that tick. The slot owns everything, never the source pointer.
+		using Handoff = window_close_queue::Handoff;
+		const bool defer = origin == wgc::CloseOrigin::WindowLost || origin == wgc::CloseOrigin::Free;
 		window_closes.Retire(close_lease, [&](window_close_bundle &owned) noexcept {
 			owned.witness = witness;
 			owned.pool = std::move(frame_pool);
@@ -397,7 +403,7 @@ void winrt_capture::close_window_capture(wgc::CloseOrigin origin) noexcept
 			owned.factory.Take(std::move(capture_factory), witness);
 			owned.interop.Take(std::move(capture_interop), witness);
 			owned.access.Take(border_access.Retire(), witness);
-		});
+		}, defer ? Handoff::NextTick : Handoff::Immediate);
 	} else if (session || frame_pool || context || device || item || capture_factory || capture_interop ||
 		   capture_dxgi_device || capture_inspectable || border_access) {
 		// An internal ownership violation must never release a final WinRT
@@ -657,8 +663,8 @@ bool winrt_capture::start_window_capture(ID3D11Device *d3d_device) noexcept
 		close_lease = window_closes.Reserve();
 		if (!close_lease) {
 			const auto pending = window_closes.Snapshot();
-			blog(LOG_WARNING, "WGC Window capture unavailable: Close capacity exhausted or worker unavailable (live=%zu pending=%zu closing=%zu, capacity=32)",
-			     pending.live, pending.pending, pending.closing);
+			blog(LOG_WARNING, "WGC Window capture unavailable: Close capacity exhausted or worker unavailable (live=%zu deferred=%zu pending=%zu closing=%zu, capacity=32)",
+			     pending.live, pending.deferred, pending.pending, pending.closing);
 			return false;
 		}
 		// The reservation also covers partial creation if a later call throws.

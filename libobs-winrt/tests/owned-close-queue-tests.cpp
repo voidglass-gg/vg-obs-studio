@@ -108,11 +108,11 @@ struct Fixture {
 		captures.push_back({std::move(lease), std::move(payload)});
 		return true;
 	}
-	void Retire(size_t index)
+	void Retire(size_t index, Queue::Handoff when = Queue::Handoff::Immediate)
 	{
 		auto &capture = captures.at(index);
 		if (capture.lease)
-			queue.Retire(capture.lease, [&](Payload &owned) noexcept { owned = std::move(capture.payload); });
+			queue.Retire(capture.lease, [&](Payload &owned) noexcept { owned = std::move(capture.payload); }, when);
 	}
 	void RetireAll() { for (size_t i = 0; i < captures.size(); ++i) Retire(i); }
 	~Fixture()
@@ -121,6 +121,34 @@ struct Fixture {
 		queue.StopAndJoin(2s, [] {});
 	}
 };
+
+static void LostWindowHandoff()
+{
+	Fixture f;
+	Check(f.queue.Start() && f.Create(1), "Window starts on owner");
+	f.Retire(0, Queue::Handoff::NextTick);
+	const auto held = f.queue.Snapshot();
+	Check(!held.live && held.deferred == 1 && !held.pending && !held.closing && !f.state.entered,
+	      "A lost window cannot enter Close during its retirement tick");
+	Check(f.Create(2) && f.captures[1].lease.index != 0, "Held slot cannot be reused");
+	f.queue.OwnerTick();
+	Check(f.state.WaitEntered() && f.queue.Snapshot().closing_ticket == 1, "Next tick hands off the first loss");
+	f.Retire(1, Queue::Handoff::NextTick);
+	Check(f.queue.Snapshot().deferred == 1, "Another retirement remains owned behind a busy worker");
+	f.state.Release();
+	Check(f.queue.StopAndJoin(2s, [] {}) && f.state.entered == 2 && f.state.released == 4 && !f.state.affinity_error,
+	      "STOP flushes a final tick without waiting for another or moving releases to the owner");
+	Check(f.queue.Start() && f.Create(3), "Queue restarts after final deferred close");
+	f.Retire(2, Queue::Handoff::NextTick);
+	Check(f.queue.StopAndJoin(2s, [] {}) && f.state.entered == 3 && !f.queue.Snapshot().deferred,
+	      "Join wakes an idle worker when all remaining work is deferred");
+	Check(f.queue.Start() && f.Create(4), "One live reservation at shutdown");
+	const bool timely = f.queue.StopAndJoin(0ms, [&] {
+		f.Retire(3, Queue::Handoff::NextTick);
+	});
+	Check(!timely && f.state.entered == 4 && f.state.released == 8 && !f.state.affinity_error,
+	      "A retirement during shutdown cannot require another graphics tick");
+}
 
 static void BlockedCloseKeepsProducerAndControlResponsive()
 {
@@ -670,6 +698,7 @@ int main(int argc, char **argv)
 			close_test::TwoTicketDrain(stage);
 		close_test::TwoTicketDrain(Step::SessionClose, true);
 		OptionalBorderConsent();
+		LostWindowHandoff();
 		BlockedCloseKeepsProducerAndControlResponsive();
 		WarningThresholdCannotAuthorizeUnload();
 		FailedInitializationAndPartialCreation();
