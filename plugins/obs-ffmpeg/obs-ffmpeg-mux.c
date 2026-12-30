@@ -1474,6 +1474,17 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 	bool is_video = packet->type == OBS_ENCODER_VIDEO;
 	size_t ret;
 
+#ifdef _WIN32
+	/* Check every Recorder record before narrowing size_t or writing the wire header. */
+	if (stream->file_opened_event && !ffm_size_valid(packet->size, codec_header)) {
+		warn("packet or codec header exceeds muxer size limit");
+		signal_failure(stream);
+		return false;
+	}
+#else
+	UNUSED_PARAMETER(codec_header);
+#endif
+
 	struct ffm_packet_info info = {.pts = packet->pts,
 				       .dts = packet->dts,
 				       .size = (uint32_t)packet->size,
@@ -1502,11 +1513,6 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 		p[50] = packet->proof_status;
 		p[51] = 0;
 		memcpy(p + 52, packet->proof_clock_epoch, 16);
-		if (packet->size > INT_MAX) {
-			warn("media packet exceeds muxer size limit");
-			signal_failure(stream);
-			return false;
-		}
 		if (!vg_valid_proof(&proof, track, is_video) ||
 		    memcmp(packet->proof_session, stream->proof_session, 16) ||
 		    memcmp(packet->proof_clock_epoch, stream->proof_epoch, 16)) {
@@ -1547,8 +1553,6 @@ static bool write_packet_internal(struct ffmpeg_muxer *stream, struct encoder_pa
 			     (void *)packet->encoder, hex, info.pts, info.dts);
 		}
 	}
-#else
-	UNUSED_PARAMETER(codec_header);
 #endif
 
 	if (stream->split_file) {

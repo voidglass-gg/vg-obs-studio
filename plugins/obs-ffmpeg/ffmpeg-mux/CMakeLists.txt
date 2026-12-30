@@ -7,7 +7,7 @@ find_package(FFmpeg REQUIRED COMPONENTS avcodec avutil avformat)
 add_executable(obs-ffmpeg-mux)
 add_executable(OBS::ffmpeg-mux ALIAS obs-ffmpeg-mux)
 
-target_sources(obs-ffmpeg-mux PRIVATE ffmpeg-mux.c ffmpeg-mux.h mux-pcm.h mux-receipt.c mux-receipt.h)
+target_sources(obs-ffmpeg-mux PRIVATE ffmpeg-mux.c ffmpeg-mux.h mux-buffer.h mux-pcm.h mux-receipt.c mux-receipt.h)
 
 set(temporal_default "")
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../../native/temporal/native-index.cpp")

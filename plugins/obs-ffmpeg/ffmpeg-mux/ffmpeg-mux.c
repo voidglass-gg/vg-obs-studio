@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "ffmpeg-mux.h"
+#include "mux-buffer.h"
 #include "mux-pcm.h"
 #include "mux-receipt.h"
 #include "mux-temporal-control.h"
@@ -56,37 +57,6 @@
 /* ------------------------------------------------------------------------- */
 
 static char *global_stream_key = "";
-
-struct resize_buf {
-	uint8_t *buf;
-	size_t size;
-	size_t capacity;
-};
-
-static inline void resize_buf_resize(struct resize_buf *rb, size_t size)
-{
-	if (!rb->buf) {
-		rb->buf = malloc(size);
-		rb->size = size;
-		rb->capacity = size;
-	} else {
-		if (rb->capacity < size) {
-			size_t capx2 = rb->capacity * 2;
-			size_t new_cap = capx2 > size ? capx2 : size;
-			rb->buf = realloc(rb->buf, new_cap);
-			rb->capacity = new_cap;
-		}
-
-		rb->size = size;
-	}
-}
-
-static inline void resize_buf_free(struct resize_buf *rb)
-{
-	free(rb->buf);
-}
-
-/* ------------------------------------------------------------------------- */
 
 struct main_params {
 	char *file;
@@ -124,23 +94,20 @@ struct main_params {
 	int codec_tag;
 };
 
+struct mux_stream {
+	struct header header;
+	AVStream *stream; /* Borrowed from the format context. */
+	AVRational time_base; /* Input clock, before the muxer adjusts stream->time_base. */
+};
+
 struct audio_params {
+	struct mux_stream output;
 	char *name;
 	int abitrate;
 	int sample_rate;
 	int frame_size;
 	int initial_padding;
 	int channels;
-};
-
-struct header {
-	uint8_t *data;
-	int size;
-};
-
-struct audio_info {
-	AVStream *stream;
-	AVCodecContext *ctx;
 };
 
 struct io_header {
@@ -163,15 +130,10 @@ struct io_buffer {
 
 struct ffmpeg_mux {
 	AVFormatContext *output;
-	AVStream *video_stream;
-	AVCodecContext *video_ctx;
+	struct mux_stream video;
 	AVPacket *packet;
-	struct audio_info *audio_infos;
 	struct main_params params;
 	struct audio_params *audio;
-	struct header video_header;
-	struct header *audio_header;
-	int num_audio_streams;
 	bool initialized;
 	struct vg_mux_proof first_proof;
 	uint64_t proof_received;
@@ -197,39 +159,44 @@ static bool ffmpeg_mux_is_network(struct ffmpeg_mux *ffm)
 	       !strncmp(ffm->params.file, RIST_PROTO, sizeof(RIST_PROTO) - 1);
 }
 
-static void header_free(struct header *header)
+static void free_mux_resources(struct ffmpeg_mux *ffm)
 {
-	free(header->data);
+	if (ffm->output && ffm->output->pb) {
+		if (!ffmpeg_mux_is_network(ffm)) {
+			av_freep(&ffm->output->pb->buffer);
+			avio_context_free(&ffm->output->pb);
+		} else {
+			avio_closep(&ffm->output->pb);
+		}
+	}
+	if (ffm->output)
+		avformat_free_context(ffm->output);
+	av_packet_free(&ffm->packet);
+
+	/* Only headers that were never transferred to a stream still own data. */
+	header_free(&ffm->video.header);
+	if (ffm->audio) {
+		for (int i = 0; i < ffm->params.tracks; ++i)
+			header_free(&ffm->audio[i].output.header);
+		free(ffm->audio);
+	}
+	dstr_free(&ffm->params.printable_file);
 }
 
-static void free_avformat(struct ffmpeg_mux *ffm)
+/* The worker owns fclose once start_file_io succeeds, even if opening AVIO fails. */
+static bool finish_file_io(struct io_buffer *io)
 {
-	if (ffm->output) {
-		avcodec_free_context(&ffm->video_ctx);
+	os_atomic_set_bool(&io->shutdown_requested, true);
+	pthread_mutex_lock(&io->data_mutex);
+	os_event_signal(io->new_data_available_event);
+	pthread_mutex_unlock(&io->data_mutex);
+	pthread_join(io->io_thread, NULL);
 
-		if (ffm->output->pb) {
-			if (!ffmpeg_mux_is_network(ffm)) {
-				av_free(ffm->output->pb->buffer);
-				avio_context_free(&ffm->output->pb);
-			} else {
-				avio_close(ffm->output->pb);
-			}
-		}
-
-		avformat_free_context(ffm->output);
-		ffm->output = NULL;
-	}
-
-	if (ffm->audio_infos) {
-		for (int i = 0; i < ffm->num_audio_streams; ++i)
-			avcodec_free_context(&ffm->audio_infos[i].ctx);
-
-		free(ffm->audio_infos);
-	}
-
-	ffm->video_stream = NULL;
-	ffm->audio_infos = NULL;
-	ffm->num_audio_streams = 0;
+	os_event_destroy(io->new_data_available_event);
+	os_event_destroy(io->buffer_space_available_event);
+	pthread_mutex_destroy(&io->data_mutex);
+	deque_free(&io->data);
+	return !os_atomic_load_bool(&io->output_error);
 }
 
 static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
@@ -259,27 +226,8 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 		}
 	}
 
-	// If we're writing to a file with the deque, shut it
-	// down gracefully
-	if (ffm->io.active) {
-		os_atomic_set_bool(&ffm->io.shutdown_requested, true);
-
-		// Wakes up the I/O thread and waits for it to finish
-		pthread_mutex_lock(&ffm->io.data_mutex);
-		os_event_signal(ffm->io.new_data_available_event);
-		pthread_mutex_unlock(&ffm->io.data_mutex);
-		pthread_join(ffm->io.io_thread, NULL);
-		if (os_atomic_load_bool(&ffm->io.output_error))
-			success = false;
-
-		// Cleanup everything else
-		os_event_destroy(ffm->io.new_data_available_event);
-		os_event_destroy(ffm->io.buffer_space_available_event);
-
-		pthread_mutex_destroy(&ffm->io.data_mutex);
-
-		deque_free(&ffm->io.data);
-	}
+	if (ffm->io.active && !finish_file_io(&ffm->io))
+		success = false;
 
 #ifdef VG_NATIVE_TEMPORAL
 	if (ffm->params.seal && vg_guard_close_writer(ffm->guard, &facts) < 0)
@@ -288,25 +236,7 @@ static bool ffmpeg_mux_free(struct ffmpeg_mux *ffm, bool input_complete)
 	if (ffm->params.seal)
 		VGDX("guardClosed", ffm->params.has_video, physical, 0, 0, 0, 0, 0, 0, 0);
 #endif
-	free_avformat(ffm);
-
-	header_free(&ffm->video_header);
-
-	if (ffm->audio_header) {
-		for (int i = 0; i < ffm->params.tracks; i++) {
-			header_free(&ffm->audio_header[i]);
-		}
-
-		free(ffm->audio_header);
-	}
-
-	if (ffm->audio) {
-		free(ffm->audio);
-	}
-
-	dstr_free(&ffm->params.printable_file);
-
-	av_packet_free(&ffm->packet);
+	free_mux_resources(ffm);
 
 	bool associated = true;
 	if (ffm->params.association) {
@@ -491,7 +421,14 @@ static bool init_params(int *argc, char ***argv, struct main_params *params, str
 		if (!get_opt_str(argc, argv, &params->acodec, "audio codec"))
 			return false;
 
+		/* Six arguments per track. Reject incomplete lists before reserving storage. */
+		if (params->tracks > *argc / 6) {
+			fputs("voidglass mux error: incomplete audio parameters\n", stderr);
+			return false;
+		}
 		audio = calloc(params->tracks, sizeof(*audio));
+		if (!audio)
+			return allocation_failed("audio parameters");
 
 		for (int i = 0; i < params->tracks; i++) {
 			if (!get_audio_params(&audio[i], argc, argv)) {
@@ -567,7 +504,7 @@ static bool new_stream(struct ffmpeg_mux *ffm, AVStream **stream, const char *na
 {
 	*stream = avformat_new_stream(ffm->output, NULL);
 	if (!*stream) {
-		fprintf(stderr, "Couldn't create stream for encoder '%s'\n", name);
+		fprintf(stderr, "voidglass mux error: couldn't create stream for encoder '%s'\n", name);
 		return false;
 	}
 
@@ -575,26 +512,81 @@ static bool new_stream(struct ffmpeg_mux *ffm, AVStream **stream, const char *na
 	return true;
 }
 
-static void create_video_stream(struct ffmpeg_mux *ffm)
+static bool set_stream_parameters(struct mux_stream *out, AVCodecContext **context)
+{
+	AVCodecParameters *par = out->stream->codecpar;
+	out->time_base = (*context)->time_base;
+	out->stream->time_base = out->time_base;
+	const int ret = avcodec_parameters_from_context(par, *context);
+	avcodec_free_context(context);
+	if (ret < 0) {
+		fprintf(stderr, "voidglass mux error: copy stream parameters: %s\n", av_err2str(ret));
+		return false;
+	}
+	if (out->time_base.num <= 0 || out->time_base.den <= 0) {
+		fputs("voidglass mux error: invalid stream time base\n", stderr);
+		return false;
+	}
+
+	/* Attach once, after the parameter copy has reset any previous extradata. */
+	take_header(par, &out->header);
+	return true;
+}
+
+static bool add_hdr_metadata(AVCodecParameters *par, int max_luminance)
+{
+	size_t content_size;
+	AVContentLightMetadata *const content = av_content_light_metadata_alloc(&content_size);
+	if (!content)
+		return allocation_failed("content light metadata");
+	content->MaxCLL = max_luminance;
+	content->MaxFALL = max_luminance;
+	if (!av_packet_side_data_add(&par->coded_side_data, &par->nb_coded_side_data,
+				     AV_PKT_DATA_CONTENT_LIGHT_LEVEL, content, content_size, 0)) {
+		av_free(content);
+		return allocation_failed("content light side data");
+	}
+
+	AVMasteringDisplayMetadata *const mastering = av_mastering_display_metadata_alloc();
+	if (!mastering)
+		return allocation_failed("mastering display metadata");
+	mastering->display_primaries[0][0] = av_make_q(17, 25);
+	mastering->display_primaries[0][1] = av_make_q(8, 25);
+	mastering->display_primaries[1][0] = av_make_q(53, 200);
+	mastering->display_primaries[1][1] = av_make_q(69, 100);
+	mastering->display_primaries[2][0] = av_make_q(3, 20);
+	mastering->display_primaries[2][1] = av_make_q(3, 50);
+	mastering->white_point[0] = av_make_q(3127, 10000);
+	mastering->white_point[1] = av_make_q(329, 1000);
+	mastering->min_luminance = av_make_q(0, 1);
+	mastering->max_luminance = av_make_q(max_luminance, 1);
+	mastering->has_primaries = 1;
+	mastering->has_luminance = 1;
+	if (!av_packet_side_data_add(&par->coded_side_data, &par->nb_coded_side_data,
+				     AV_PKT_DATA_MASTERING_DISPLAY_METADATA, mastering, sizeof(*mastering), 0)) {
+		av_free(mastering);
+		return allocation_failed("mastering display side data");
+	}
+	return true;
+}
+
+static bool create_video_stream(struct ffmpeg_mux *ffm)
 {
 	AVCodecContext *context;
-	void *extradata = NULL;
 	const char *name = ffm->params.vcodec;
 
 	const AVCodecDescriptor *codec = avcodec_descriptor_get_by_name(name);
 	if (!codec) {
 		fprintf(stderr, "Couldn't find codec '%s'\n", name);
-		return;
+		return true; /* Unsupported streams may be skipped, allocation errors may not. */
 	}
 
-	if (!new_stream(ffm, &ffm->video_stream, name))
-		return;
-
-	if (ffm->video_header.size) {
-		extradata = av_memdup(ffm->video_header.data, ffm->video_header.size);
-	}
+	if (!new_stream(ffm, &ffm->video.stream, name))
+		return false;
 
 	context = avcodec_alloc_context3(NULL);
+	if (!context)
+		return allocation_failed("video context");
 	context->codec_type = codec->type;
 	context->codec_id = codec->id;
 	context->codec_tag = ffm->params.codec_tag;
@@ -608,95 +600,57 @@ static void create_video_stream(struct ffmpeg_mux *ffm)
 	context->colorspace = ffm->params.colorspace;
 	context->color_range = ffm->params.color_range;
 	context->chroma_sample_location = ffm->params.chroma_sample_location;
-	context->extradata = extradata;
-	context->extradata_size = ffm->video_header.size;
 	context->time_base = (AVRational){ffm->params.fps_den, ffm->params.fps_num};
 
-	ffm->video_stream->time_base = context->time_base;
-	ffm->video_stream->avg_frame_rate = av_inv_q(context->time_base);
+	ffm->video.stream->avg_frame_rate = av_inv_q(context->time_base);
 
 	if (ffm->output->oformat->flags & AVFMT_GLOBALHEADER)
 		context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-
-	avcodec_parameters_from_context(ffm->video_stream->codecpar, context);
-
-	const int max_luminance = ffm->params.max_luminance;
-	if (max_luminance > 0) {
-		size_t content_size;
-		AVContentLightMetadata *const content = av_content_light_metadata_alloc(&content_size);
-		content->MaxCLL = max_luminance;
-		content->MaxFALL = max_luminance;
-		av_packet_side_data_add(&ffm->video_stream->codecpar->coded_side_data,
-					&ffm->video_stream->codecpar->nb_coded_side_data,
-					AV_PKT_DATA_CONTENT_LIGHT_LEVEL, (uint8_t *)content, content_size, 0);
-
-		AVMasteringDisplayMetadata *const mastering = av_mastering_display_metadata_alloc();
-		mastering->display_primaries[0][0] = av_make_q(17, 25);
-		mastering->display_primaries[0][1] = av_make_q(8, 25);
-		mastering->display_primaries[1][0] = av_make_q(53, 200);
-		mastering->display_primaries[1][1] = av_make_q(69, 100);
-		mastering->display_primaries[2][0] = av_make_q(3, 20);
-		mastering->display_primaries[2][1] = av_make_q(3, 50);
-		mastering->white_point[0] = av_make_q(3127, 10000);
-		mastering->white_point[1] = av_make_q(329, 1000);
-		mastering->min_luminance = av_make_q(0, 1);
-		mastering->max_luminance = av_make_q(max_luminance, 1);
-		mastering->has_primaries = 1;
-		mastering->has_luminance = 1;
-		av_packet_side_data_add(&ffm->video_stream->codecpar->coded_side_data,
-					&ffm->video_stream->codecpar->nb_coded_side_data,
-					AV_PKT_DATA_MASTERING_DISPLAY_METADATA, (uint8_t *)mastering,
-					sizeof(*mastering), 0);
-	}
-
-	ffm->video_ctx = context;
+	if (!set_stream_parameters(&ffm->video, &context))
+		return false;
+	return ffm->params.max_luminance <= 0 ||
+	       add_hdr_metadata(ffm->video.stream->codecpar, ffm->params.max_luminance);
 }
 
-static void create_audio_stream(struct ffmpeg_mux *ffm, int idx)
+static bool create_audio_stream(struct ffmpeg_mux *ffm, int idx)
 {
 	AVCodecContext *context;
-	AVStream *stream;
-	void *extradata = NULL;
+	struct audio_params *audio = &ffm->audio[idx];
 	const char *name = ffm->params.acodec;
 	int channels;
 
 	const AVCodecDescriptor *codec_desc = avcodec_descriptor_get_by_name(name);
 	if (!codec_desc) {
 		fprintf(stderr, "Couldn't find codec descriptor '%s'\n", name);
-		return;
+		return true;
 	}
 
 	const AVCodec *codec = avcodec_find_encoder(codec_desc->id);
 	if (!codec) {
 		fprintf(stderr, "Couldn't find codec '%s'\n", name);
-		return;
+		return true;
 	}
 
-	if (!new_stream(ffm, &stream, name))
-		return;
+	if (!new_stream(ffm, &audio->output.stream, name))
+		return false;
 
-	av_dict_set(&stream->metadata, "title", ffm->audio[idx].name, 0);
-
-	stream->time_base = (AVRational){1, ffm->audio[idx].sample_rate};
-
-	if (ffm->audio_header[idx].size) {
-		extradata = av_memdup(ffm->audio_header[idx].data, ffm->audio_header[idx].size);
-	}
+	if (av_dict_set(&audio->output.stream->metadata, "title", audio->name, 0) < 0)
+		return allocation_failed("audio title");
 
 	context = avcodec_alloc_context3(NULL);
+	if (!context)
+		return allocation_failed("audio context");
 	context->codec_type = codec->type;
 	context->codec_id = codec->id;
 	if (!(codec_desc->props & AV_CODEC_PROP_LOSSLESS))
-		context->bit_rate = (int64_t)ffm->audio[idx].abitrate * 1000;
+		context->bit_rate = (int64_t)audio->abitrate * 1000;
 
-	channels = ffm->audio[idx].channels;
-	context->sample_rate = ffm->audio[idx].sample_rate;
+	channels = audio->channels;
+	context->sample_rate = audio->sample_rate;
 	if (!(codec->capabilities & AV_CODEC_CAP_VARIABLE_FRAME_SIZE))
-		context->frame_size = ffm->audio[idx].frame_size;
+		context->frame_size = audio->frame_size;
 
-	context->time_base = stream->time_base;
-	context->extradata = extradata;
-	context->extradata_size = ffm->audio_header[idx].size;
+	context->time_base = (AVRational){1, audio->sample_rate};
 	av_channel_layout_default(&context->ch_layout, channels);
 	//avutil default channel layout for 5 channels is 5.0 ; fix for 4.1
 	if (channels == 5)
@@ -705,47 +659,21 @@ static void create_audio_stream(struct ffmpeg_mux *ffm, int idx)
 		context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
 	// Set initial padding so that priming samples are skipped
-	context->initial_padding = ffm->audio[idx].initial_padding;
-
-	avcodec_parameters_from_context(stream->codecpar, context);
-
-	ffm->audio_infos[ffm->num_audio_streams].stream = stream;
-	ffm->audio_infos[ffm->num_audio_streams].ctx = context;
-	ffm->num_audio_streams++;
+	context->initial_padding = audio->initial_padding;
+	return set_stream_parameters(&audio->output, &context);
 }
 
 static bool init_streams(struct ffmpeg_mux *ffm)
 {
-	if (ffm->params.has_video)
-		create_video_stream(ffm);
-
-	if (ffm->params.tracks) {
-		ffm->audio_infos = calloc(ffm->params.tracks, sizeof(*ffm->audio_infos));
-
-		for (int i = 0; i < ffm->params.tracks; i++)
-			create_audio_stream(ffm, i);
-	}
-
-	if (!ffm->video_stream && !ffm->num_audio_streams)
+	if (ffm->params.has_video && !create_video_stream(ffm))
 		return false;
 
-	return true;
-}
-
-static void set_header(struct header *header, uint8_t *data, size_t size)
-{
-	header->size = (int)size;
-	header->data = malloc(size);
-	memcpy(header->data, data, size);
-}
-
-static void ffmpeg_mux_header(struct ffmpeg_mux *ffm, uint8_t *data, struct ffm_packet_info *info)
-{
-	if (info->type == FFM_PACKET_VIDEO) {
-		set_header(&ffm->video_header, data, (size_t)info->size);
-	} else {
-		set_header(&ffm->audio_header[info->index], data, (size_t)info->size);
+	for (int i = 0; i < ffm->params.tracks; ++i) {
+		if (!create_audio_stream(ffm, i))
+			return false;
 	}
+
+	return ffm->output->nb_streams != 0;
 }
 
 static size_t safe_read(void *vdata, size_t size)
@@ -766,42 +694,14 @@ static size_t safe_read(void *vdata, size_t size)
 	return read_size;
 }
 
-static bool ffmpeg_mux_get_header(struct ffmpeg_mux *ffm, enum ffm_packet_type type, uint32_t index)
-{
-	struct ffm_packet_info info = {0};
-
-	bool success = safe_read(&info, sizeof(info)) == sizeof(info);
-	if (success && (info.type != type || info.index != index || info.size > INT_MAX))
-		return false;
-	if (success) {
-		uint8_t *data = malloc(info.size);
-		if (info.size && !data)
-			return false;
-
-		if (safe_read(data, info.size) == info.size) {
-			ffmpeg_mux_header(ffm, data, &info);
-		} else {
-			success = false;
-		}
-
-		free(data);
-	}
-
-	return success;
-}
-
 static inline bool ffmpeg_mux_get_extra_data(struct ffmpeg_mux *ffm)
 {
-	if (ffm->params.has_video) {
-		if (!ffmpeg_mux_get_header(ffm, FFM_PACKET_VIDEO, 0)) {
-			return false;
-		}
-	}
+	if (ffm->params.has_video && !ffmpeg_mux_get_header(&ffm->video.header, FFM_PACKET_VIDEO, 0, safe_read))
+		return false;
 
 	for (int i = 0; i < ffm->params.tracks; i++) {
-		if (!ffmpeg_mux_get_header(ffm, FFM_PACKET_AUDIO, (uint32_t)i)) {
+		if (!ffmpeg_mux_get_header(&ffm->audio[i].output.header, FFM_PACKET_AUDIO, (uint32_t)i, safe_read))
 			return false;
-		}
 	}
 
 	return true;
@@ -1114,6 +1014,8 @@ static inline int open_output_file(struct ffmpeg_mux *ffm)
 #ifdef VG_NATIVE_TEMPORAL
 		if (ffm->params.seal) {
 			ret = vg_guard_open(&ffm->guard, ffm->output, ffm->params.file);
+			if (ret == AVERROR(ENOMEM))
+				allocation_failed("guarded output");
 			if (ret < 0)
 				return FFM_ERROR;
 			HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, ffm->params.file_open_event);
@@ -1166,10 +1068,13 @@ static inline int open_output_file(struct ffmpeg_mux *ffm)
 
 	AVDictionary *dict = NULL;
 	if ((ret = av_dict_parse_string(&dict, ffm->params.muxer_settings, "=", " ", 0))) {
+		av_dict_free(&dict);
+		if (ret == AVERROR(ENOMEM)) {
+			allocation_failed("muxer settings");
+			return FFM_ERROR;
+		}
 		fprintf(stderr, "Failed to parse muxer settings: %s\n%s\n", av_err2str(ret),
 			ffm->params.muxer_settings);
-
-		av_dict_free(&dict);
 	}
 
 	if (av_dict_count(dict) > 0) {
@@ -1235,7 +1140,7 @@ static int ffmpeg_mux_init_context(struct ffmpeg_mux *ffm)
 
 	ret = avformat_alloc_output_context2(&ffm->output, output_format, NULL, ffm->params.file);
 	if (ret < 0) {
-		fprintf(stderr, "Couldn't initialize output context: %s\n", av_err2str(ret));
+		fprintf(stderr, "voidglass mux error: couldn't initialize output context: %s\n", av_err2str(ret));
 		return FFM_ERROR;
 	}
 
@@ -1276,17 +1181,15 @@ static int ffmpeg_mux_init_internal(struct ffmpeg_mux *ffm, int argc, char *argv
 	if (!init_params(&argc, &argv, &ffm->params, &ffm->audio))
 		return FFM_ERROR;
 
-	if (ffm->params.tracks) {
-		ffm->audio_header = calloc(ffm->params.tracks, sizeof(*ffm->audio_header));
-	}
-
 	if (!ffmpeg_mux_get_extra_data(ffm))
 		return FFM_ERROR;
 
 	ffm->packet = av_packet_alloc();
+	if (!ffm->packet) {
+		allocation_failed("media packet descriptor");
+		return FFM_ERROR;
+	}
 
-	/* ffmpeg does not have a way of telling what's supported
-	 * for a given output format, so we try each possibility */
 	return ffmpeg_mux_init_context(ffm);
 }
 
@@ -1302,44 +1205,18 @@ static int ffmpeg_mux_init(struct ffmpeg_mux *ffm, int argc, char *argv[])
 	return ret;
 }
 
-static inline int get_index(struct ffmpeg_mux *ffm, struct ffm_packet_info *info)
+static struct mux_stream *packet_stream(struct ffmpeg_mux *ffm, const struct ffm_packet_info *info)
 {
-	if (info->type == FFM_PACKET_VIDEO) {
-		if (ffm->video_stream) {
-			return ffm->video_stream->id;
-		}
-	} else if (info->type == FFM_PACKET_AUDIO && info->index < (uint32_t)ffm->num_audio_streams) {
-		return ffm->audio_infos[info->index].stream->id;
-	}
-
-	return -1;
-}
-
-static AVCodecContext *get_codec_context(struct ffmpeg_mux *ffm, struct ffm_packet_info *info)
-{
-	if (info->type == FFM_PACKET_VIDEO) {
-		if (ffm->video_stream) {
-			return ffm->video_ctx;
-		}
-	} else {
-		if ((int)info->index < ffm->num_audio_streams) {
-			return ffm->audio_infos[info->index].ctx;
-		}
-	}
-
+	if (info->type == FFM_PACKET_VIDEO)
+		return &ffm->video;
+	if (info->type == FFM_PACKET_AUDIO && info->index < (uint32_t)ffm->params.tracks)
+		return &ffm->audio[info->index].output;
 	return NULL;
 }
 
-static inline AVStream *get_stream(struct ffmpeg_mux *ffm, int idx)
+static inline int64_t rescale_ts(const struct mux_stream *out, int64_t val)
 {
-	return ffm->output->streams[idx];
-}
-
-static inline int64_t rescale_ts(struct ffmpeg_mux *ffm, AVRational codec_time_base, int64_t val, int idx)
-{
-	AVStream *stream = get_stream(ffm, idx);
-
-	return av_rescale_q_rnd(val / codec_time_base.num, codec_time_base, stream->time_base,
+	return av_rescale_q_rnd(val / out->time_base.num, out->time_base, out->stream->time_base,
 				AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
 }
 
@@ -1358,10 +1235,10 @@ static bool accept_metadata_failure(struct ffmpeg_mux *ffm, const char *reason)
 static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struct ffm_packet_info *info,
 				     const struct vg_mux_proof *proof, const uint8_t *pcm, size_t pcm_size)
 {
-	int idx = get_index(ffm, info);
+	const struct mux_stream *out = packet_stream(ffm, info);
 
 	/* The muxer might not support video/audio, or multiple audio tracks */
-	if (idx == -1) {
+	if (!out || !out->stream) {
 		if (ffm->params.file_open_event || proof) {
 			fprintf(stderr, "voidglass mux error: packet has no muxed stream\n");
 			return false;
@@ -1369,13 +1246,13 @@ static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struc
 		return true;
 	}
 
-	const AVRational codec_time_base = get_codec_context(ffm, info)->time_base;
+	const int idx = out->stream->id;
 
 	ffm->packet->data = buf;
 	ffm->packet->size = (int)info->size;
 	ffm->packet->stream_index = idx;
-	ffm->packet->pts = rescale_ts(ffm, codec_time_base, info->pts, idx);
-	ffm->packet->dts = rescale_ts(ffm, codec_time_base, info->dts, idx);
+	ffm->packet->pts = rescale_ts(out, info->pts);
+	ffm->packet->dts = rescale_ts(out, info->dts);
 
 	if (info->keyframe)
 		ffm->packet->flags = AV_PKT_FLAG_KEY;
@@ -1406,7 +1283,7 @@ static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struc
 			uint8_t *side = av_packet_new_side_data(ffm->packet, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL,
 								  8 + sizeof(proof->bytes));
 			if (!side)
-				return false;
+				return allocation_failed("packet proof");
 			AV_WB64(side, 1);
 			memcpy(side + 8, p, sizeof(proof->bytes));
 		}
@@ -1415,7 +1292,7 @@ static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struc
 		if (ffm->params.proof_diagnostics) {
 			char hex[VG_PROOF_SIZE * 2 + 1];
 			obs_mux_proof_hex(proof->bytes, sizeof(proof->bytes), hex);
-			AVRational tb = get_stream(ffm, idx)->time_base;
+			AVRational tb = out->stream->time_base;
 			fprintf(stderr, "[VGQ1.receive] token=%s pts=%" PRId64 " dts=%" PRId64 " base=%d/%d\n",
 				hex, ffm->packet->pts, ffm->packet->dts, tb.num, tb.den);
 		}
@@ -1436,18 +1313,31 @@ static inline bool ffmpeg_mux_packet(struct ffmpeg_mux *ffm, uint8_t *buf, struc
 static inline bool read_change_file(struct ffmpeg_mux *ffm, uint32_t size, struct resize_buf *filename, int argc,
 				    char **argv)
 {
-	resize_buf_resize(filename, size + 1);
-	if (safe_read(filename->buf, size) != size) {
+	/* params.file can still point into filename until the previous output closes. */
+	struct resize_buf next = {0};
+	if (size == UINT32_MAX) {
+		fputs("voidglass mux error: output filename too long\n", stderr);
 		return false;
 	}
-	filename->buf[size] = 0;
+	if (!resize_buf_resize(&next, (size_t)size + 1))
+		return allocation_failed("output filename");
+	if (safe_read(next.buf, size) != size) {
+		fputs("voidglass mux error: incomplete output filename\n", stderr);
+		resize_buf_free(&next);
+		return false;
+	}
+	next.buf[size] = 0;
 
 #ifdef ENABLE_FFMPEG_MUX_DEBUG
-	fprintf(stderr, "info: New output file name: %s\n", filename->buf);
+	fprintf(stderr, "info: New output file name: %s\n", next.buf);
 #endif
 
-	if (!ffmpeg_mux_free(ffm, true))
+	if (!ffmpeg_mux_free(ffm, true)) {
+		resize_buf_free(&next);
 		return false;
+	}
+	resize_buf_free(filename);
+	*filename = next;
 
 	char *argv1_backup = argv[1];
 	argv[1] = (char *)filename->buf;
@@ -1465,7 +1355,7 @@ static inline bool read_change_file(struct ffmpeg_mux *ffm, uint32_t size, struc
 /* ------------------------------------------------------------------------- */
 
 #ifdef _WIN32
-int wmain(int argc, wchar_t *argv_w[])
+static int mux_main(int argc, char **argv)
 #else
 int main(int argc, char *argv[])
 #endif
@@ -1477,31 +1367,6 @@ int main(int argc, char *argv[])
 	bool fail = false;
 	int ret;
 
-#ifdef _WIN32
-	char **argv;
-
-	SetErrorMode(SEM_FAILCRITICALERRORS);
-	SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
-	SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-	SetDllDirectoryW(L"");
-
-	PROCESS_MITIGATION_IMAGE_LOAD_POLICY policy = {0};
-	policy.PreferSystem32Images = 1;
-	SetProcessMitigationPolicy(ProcessImageLoadPolicy, &policy, sizeof(policy));
-
-	argv = malloc(argc * sizeof(char *));
-	for (int i = 0; i < argc; i++) {
-		size_t len = wcslen(argv_w[i]);
-		int size;
-
-		size = WideCharToMultiByte(CP_UTF8, 0, argv_w[i], (int)len, NULL, 0, NULL, NULL);
-		argv[i] = malloc(size + 1);
-		WideCharToMultiByte(CP_UTF8, 0, argv_w[i], (int)len, argv[i], size + 1, NULL, NULL);
-		argv[i][size] = 0;
-	}
-
-	_setmode(_fileno(stdin), O_BINARY);
-#endif
 	setvbuf(stderr, NULL, _IONBF, 0);
 
 	ret = ffmpeg_mux_init(&ffm, argc, argv);
@@ -1520,7 +1385,7 @@ int main(int argc, char *argv[])
 	while (!fail) {
 		size_t size = safe_read(&info, sizeof(info));
 		if (size != sizeof(info)) {
-			if (strict && (size != 0 || ferror(stdin))) {
+			if ((strict || local_file) && (size != 0 || ferror(stdin))) {
 				fprintf(stderr, "voidglass mux error: read media packet header\n");
 				fail = true;
 			}
@@ -1601,7 +1466,16 @@ int main(int argc, char *argv[])
 				break;
 			}
 		}
-		resize_buf_resize(&rb, info.size);
+		if (!ffm_size_valid(info.size, false)) {
+			fputs("voidglass mux error: media packet too large\n", stderr);
+			fail = true;
+			break;
+		}
+		if (!resize_buf_resize(&rb, info.size)) {
+			allocation_failed("media packet");
+			fail = true;
+			break;
+		}
 		if (safe_read(rb.buf, info.size) == info.size) {
 			/* The producer still owns a valid encoded payload when its
 			 * per-unit temporal metadata is unavailable. STOP counts it. */
@@ -1618,18 +1492,56 @@ int main(int argc, char *argv[])
 	}
 	const uint64_t received = ffm.proof_received;
 	const bool diagnostics = ffm.params.proof_diagnostics;
-	const bool finalized = ffmpeg_mux_free(&ffm, !fail);
+	/* A failed rotation can already have closed the old output and unwound the new one. */
+	const bool finalized = ffm.initialized && ffmpeg_mux_free(&ffm, !fail);
 	if (diagnostics)
 		fprintf(stderr, "[VGQ1.close] received=%" PRIu64 " finalized=%d\n", received, !fail && finalized);
 	if (exclusive && !fail && finalized)
 		fprintf(stderr, "exclusive file closed\n");
 	resize_buf_free(&rb);
 	resize_buf_free(&rb_filename);
+	return (strict || local_file) && (fail || !finalized) ? FFM_ERROR : FFM_SUCCESS;
+}
 
 #ifdef _WIN32
+int wmain(int argc, wchar_t *argv_w[])
+{
+	SetErrorMode(SEM_FAILCRITICALERRORS);
+	SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
+	SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+	SetDllDirectoryW(L"");
+
+	PROCESS_MITIGATION_IMAGE_LOAD_POLICY policy = {0};
+	policy.PreferSystem32Images = 1;
+	SetProcessMitigationPolicy(ProcessImageLoadPolicy, &policy, sizeof(policy));
+
+	_setmode(_fileno(stdin), O_BINARY);
+
+	int ret = FFM_ERROR;
+	char **argv = calloc(argc, sizeof(*argv));
+	if (!argv) {
+		allocation_failed("argument list");
+		return FFM_ERROR;
+	}
+	for (int i = 0; i < argc; i++) {
+		const int size = WideCharToMultiByte(CP_UTF8, 0, argv_w[i], -1, NULL, 0, NULL, NULL);
+		if (size > 0) {
+			argv[i] = malloc((size_t)size);
+			if (!argv[i]) {
+				allocation_failed("argument");
+				goto cleanup;
+			}
+			if (WideCharToMultiByte(CP_UTF8, 0, argv_w[i], -1, argv[i], size, NULL, NULL) == size)
+				continue;
+		}
+		fputs("voidglass mux error: convert argument to UTF-8\n", stderr);
+		goto cleanup;
+	}
+	ret = mux_main(argc, argv);
+cleanup:
 	for (int i = 0; i < argc; i++)
 		free(argv[i]);
 	free(argv);
-#endif
-	return (strict || local_file) && (fail || !finalized) ? FFM_ERROR : FFM_SUCCESS;
+	return ret;
 }
+#endif

@@ -16,8 +16,11 @@
 
 #pragma once
 
+#include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <libavcodec/defs.h>
 
 enum ffm_packet_type {
 	FFM_PACKET_VIDEO,
@@ -33,6 +36,12 @@ enum ffm_packet_type {
 #define FFM_SUCCESS 0
 #define FFM_ERROR -1
 #define FFM_UNSUPPORTED -2
+
+/* The wire uses uint32_t, but AVPacket and codec parameters use signed lengths. */
+static inline bool ffm_size_valid(size_t size, bool codec_header)
+{
+	return size <= (size_t)INT_MAX - (codec_header ? AV_INPUT_BUFFER_PADDING_SIZE : 0);
+}
 
 struct ffm_packet_info {
 	int64_t pts;
