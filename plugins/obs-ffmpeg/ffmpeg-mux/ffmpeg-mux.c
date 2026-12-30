@@ -696,11 +696,13 @@ static size_t safe_read(void *vdata, size_t size)
 
 static inline bool ffmpeg_mux_get_extra_data(struct ffmpeg_mux *ffm)
 {
-	if (ffm->params.has_video && !ffmpeg_mux_get_header(&ffm->video.header, FFM_PACKET_VIDEO, 0, safe_read))
+	if (ffm->params.has_video && !ffmpeg_mux_get_header(&ffm->video.header, FFM_PACKET_VIDEO, 0, safe_read, false))
 		return false;
 
 	for (int i = 0; i < ffm->params.tracks; i++) {
-		if (!ffmpeg_mux_get_header(&ffm->audio[i].output.header, FFM_PACKET_AUDIO, (uint32_t)i, safe_read))
+		const bool first_mka_header = !i && !ffm->params.has_video && ffm->params.file_open_event;
+		if (!ffmpeg_mux_get_header(&ffm->audio[i].output.header, FFM_PACKET_AUDIO, (uint32_t)i, safe_read,
+					   first_mka_header))
 			return false;
 	}
 

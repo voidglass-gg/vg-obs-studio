@@ -78,10 +78,15 @@ static inline void take_header(AVCodecParameters *par, struct header *header)
 }
 
 static inline bool ffmpeg_mux_get_header(struct header *header, enum ffm_packet_type type, uint32_t index,
-					 size_t (*read_data)(void *, size_t))
+					 size_t (*read_data)(void *, size_t), bool first_mka_header)
 {
 	struct ffm_packet_info info = {0};
-	if (read_data(&info, sizeof(info)) != sizeof(info) || info.type != type || info.index != index ||
+	const size_t count = read_data(&info, sizeof(info));
+	/* STOP before the first AAC packet closes the exclusive MKA pipe without
+	 * sending headers. Fail opening and let the parent report that stop. */
+	if (first_mka_header && !count && feof(stdin) && !ferror(stdin))
+		return false;
+	if (count != sizeof(info) || info.type != type || info.index != index ||
 	    !ffm_size_valid(info.size, true)) {
 		fputs("voidglass mux error: invalid codec header\n", stderr);
 		return false;

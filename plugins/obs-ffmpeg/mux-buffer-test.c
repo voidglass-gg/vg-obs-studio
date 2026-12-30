@@ -117,7 +117,7 @@ static bool check_header(enum ffm_packet_type type, uint32_t index)
 	available = sizeof(payload);
 	reads = attempts = releases = 0;
 	refuse = false;
-	CHECK(ffmpeg_mux_get_header(&header, type, index, read_header));
+	CHECK(ffmpeg_mux_get_header(&header, type, index, read_header, false));
 	CHECK(header.data && header.size == sizeof(payload));
 	CHECK(requested == sizeof(payload) + AV_INPUT_BUFFER_PADDING_SIZE);
 	CHECK(!memcmp(header.data, payload, sizeof(payload)));
@@ -127,28 +127,28 @@ static bool check_header(enum ffm_packet_type type, uint32_t index)
 	uint8_t *const old = header.data;
 	reads = 0;
 	refuse = true;
-	CHECK(!ffmpeg_mux_get_header(&header, type, index, read_header));
+	CHECK(!ffmpeg_mux_get_header(&header, type, index, read_header, false));
 	CHECK(attempts == 2 && reads == 1 && !releases);
 	CHECK(header.data == old && header.size == sizeof(payload) && !memcmp(old, payload, sizeof(payload)));
 
 	reads = 0;
-	CHECK(!ffmpeg_mux_get_header(&header, type, index + 1, read_header));
+	CHECK(!ffmpeg_mux_get_header(&header, type, index + 1, read_header, false));
 	CHECK(attempts == 2 && reads == 1 && header.data == old);
 	reads = 0;
 	CHECK(!ffmpeg_mux_get_header(&header, type == FFM_PACKET_VIDEO ? FFM_PACKET_AUDIO : FFM_PACKET_VIDEO,
-				     index, read_header));
+				     index, read_header, false));
 	CHECK(attempts == 2 && reads == 1 && header.data == old);
 
 	reads = 0;
 	refuse = false;
 	--available;
-	CHECK(!ffmpeg_mux_get_header(&header, type, index, read_header));
+	CHECK(!ffmpeg_mux_get_header(&header, type, index, read_header, false));
 	CHECK(attempts == 3 && reads == 2 && releases == 1);
 	CHECK(header.data == old && header.size == sizeof(payload) && !memcmp(old, payload, sizeof(payload)));
 
 	reads = 0;
 	info.size = INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE + 1;
-	CHECK(!ffmpeg_mux_get_header(&header, type, index, read_header));
+	CHECK(!ffmpeg_mux_get_header(&header, type, index, read_header, false));
 	CHECK(attempts == 3 && reads == 1 && releases == 1 && header.data == old);
 
 	AVCodecParameters par = {0};
@@ -159,14 +159,14 @@ static bool check_header(enum ffm_packet_type type, uint32_t index)
 	test_free(par.extradata);
 	reads = 0;
 	info.size = 0;
-	CHECK(ffmpeg_mux_get_header(&header, type, index, read_header));
+	CHECK(ffmpeg_mux_get_header(&header, type, index, read_header, false));
 	CHECK(attempts == 3 && reads == 1 && releases == 2 && !header.data && !header.size);
 
 	/* Initialization can stop before the stream takes ownership. */
 	reads = 0;
 	info.size = sizeof(payload);
 	available = sizeof(payload);
-	CHECK(ffmpeg_mux_get_header(&header, type, index, read_header));
+	CHECK(ffmpeg_mux_get_header(&header, type, index, read_header, false));
 	header_free(&header);
 	header_free(&header);
 	CHECK(attempts == 4 && reads == 2 && releases == 3 && !header.data && !header.size);
