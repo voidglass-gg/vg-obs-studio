@@ -62,6 +62,12 @@ function(_get_dependency_data variable_name)
       string(JSON vendor_data GET ${preset_member_data} "vendor")
       string(JSON vendor_data GET ${vendor_data} "obsproject.com/obs-studio")
       string(JSON dependency_data GET ${vendor_data} "dependencies")
+      # The Recorder's private Matroska writer and the mux helper share
+      # avformat ABI 61. Keep standalone OBS on its own SDK.
+      if(CMAKE_VS_PLATFORM_NAME STREQUAL "x64" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../native/temporal/native-index.cpp")
+        string(JSON recorder_sdk GET "${dependency_data}" recorderPrebuilt)
+        string(JSON dependency_data SET "${dependency_data}" prebuilt "${recorder_sdk}")
+      endif()
       break()
     else()
       continue()

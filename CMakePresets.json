@@ -37,6 +37,14 @@
                       "windows-arm64": "53c13f0634ebe27b8fb2aa17378d780210936428514b7bd47f64040c3b30d750"
                   }
               },
+              "recorderPrebuilt": {
+                  "version": "2025-08-23",
+                  "baseUrl": "https://github.com/obsproject/obs-deps/releases/download",
+                  "label": "Recorder obs-deps (avformat 61)",
+                  "hashes": {
+                      "windows-x64": "8de229cff6f1981508c0eb646b35e644633a5855787b9f5d3b90ae2aeb87ffc1"
+                  }
+              },
               "qt6": {
                   "version": "2026-06-25",
                   "baseUrl": "https://github.com/obsproject/obs-deps/releases/download",
