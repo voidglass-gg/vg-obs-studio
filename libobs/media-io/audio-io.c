@@ -27,6 +27,7 @@
 
 #include "audio-io.h"
 #include "audio-resampler.h"
+#include "../obs-vg-pump.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -157,7 +158,7 @@ static inline void clamp_audio_output(struct audio_output *audio, size_t bytes)
 	}
 }
 
-static void input_and_output(struct audio_output *audio, uint64_t audio_time, uint64_t prev_time)
+bool vg_audio_emit(struct audio_output *audio, uint64_t audio_time, uint64_t prev_time, uint32_t frames)
 {
 	size_t bytes = AUDIO_OUTPUT_FRAMES * audio->block_size;
 	struct audio_output_data data[MAX_AUDIO_MIXES];
@@ -192,14 +193,33 @@ static void input_and_output(struct audio_output *audio, uint64_t audio_time, ui
 	/* get new audio data */
 	success = audio->input_cb(audio->input_param, prev_time, audio_time, &new_ts, active_mixes, data);
 	if (!success)
-		return;
+		return false;
 
 	/* clamps audio data to -1.0..1.0 */
 	clamp_audio_output(audio, bytes);
 
 	/* output */
 	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++)
-		do_audio_output(audio, i, new_ts, AUDIO_OUTPUT_FRAMES);
+		do_audio_output(audio, i, new_ts, frames);
+	return true;
+}
+
+bool vg_audio_eof(audio_t *audio)
+{
+	bool ok = true;
+	/* Same connection lifetime as do_audio_output. No sentinels are
+	 * dispatched to raw listeners. Encoder callbacks may disconnect. */
+	pthread_mutex_lock(&audio->input_mutex);
+	for (size_t m = 0; m < MAX_AUDIO_MIXES; ++m) {
+		struct audio_mix *mix = &audio->mixes[m];
+		for (size_t i = mix->inputs.num; i > 0; --i) {
+			struct audio_input *in = mix->inputs.array + i - 1;
+			if (!vg_encoder_eof(in->callback, in->param))
+				ok = false;
+		}
+	}
+	pthread_mutex_unlock(&audio->input_mutex);
+	return ok;
 }
 
 static void *audio_thread(void *param)
@@ -228,7 +248,11 @@ static void *audio_thread(void *param)
 
 		profile_start(audio_thread_name);
 
-		input_and_output(audio, audio_time, prev_time);
+		/* Service a STOP even when no further input callback will run.
+		 * Only the core's own clock carries this private parameter. */
+		if (audio->input_cb != audio_callback || !audio->input_param ||
+		    !vg_audio_tick(audio, start_time, prev_time, audio_time))
+			vg_audio_emit(audio, audio_time, prev_time, AUDIO_OUTPUT_FRAMES);
 		prev_time = audio_time;
 
 		profile_end(audio_thread_name);

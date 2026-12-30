@@ -135,21 +135,27 @@ static inline void vg_terminal_publish(const char *event, uint32_t pid, const ui
 		snprintf(t.reason, sizeof(t.reason), "%s", why);
 	}
 	vg_terminal_encode(text, &t);
-	const char *fault = getenv("VOIDGLASS_SEAL_TEST_TRUNCATE_OUTPUT");
 	int sent;
+#ifdef VOIDGLASS_TEST_FAULTS
+	const char *fault = getenv("VOIDGLASS_SEAL_TEST_TRUNCATE_OUTPUT");
 	if (fault && strtoul(fault, NULL, 10) == vg_terminal_read(scope + 32, 4))
 		sent = fprintf(stderr, "%.70s", text);
 	else
+#endif
 		sent = fprintf(stderr, "%s\n", text);
 	/* If the reader never recognizes the fence it can be waiting for EOF.
 	 * Cancel under the SAME mutex that the reader must own before registering.
 	 * A writer already inside the transaction keeps its guards until ACK
 	 * or process death even when the ordinary notification deadline passes. */
+#ifdef VOIDGLASS_TEST_FAULTS
 	const uint64_t output = vg_terminal_read(scope + 32, 4);
 	const char *drop = getenv("VOIDGLASS_SEAL_TEST_DROP_FENCE_OUTPUT");
 	const char *late = getenv("VOIDGLASS_SEAL_TEST_LATE_FENCE_OUTPUT");
 	const int replay = late && strtoul(late, NULL, 10) == output;
 	const int omit = replay || (drop && strtoul(drop, NULL, 10) == output);
+#else
+	const int omit = 0;
+#endif
 	const int notified = sent >= 0 && (omit || fprintf(stderr, "VGCE1 %s\n", event) > 0) &&
 			     fflush(stderr) == 0;
 	if (parent && ack && commit) {
@@ -164,7 +170,9 @@ static inline void vg_terminal_publish(const char *event, uint32_t pid, const ui
 				if (WaitForSingleObject(ack, 0) == WAIT_TIMEOUT) {
 					SetEvent(ack);
 					fputs("[VGCT1.cancel] receipt deadline elapsed\n", stderr);
+#ifdef VOIDGLASS_TEST_FAULTS
 					if (replay) fprintf(stderr, "VGCE1 %s\n", event);
+#endif
 				}
 				ReleaseMutex(commit);
 			}

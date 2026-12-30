@@ -3,6 +3,37 @@
 #include <obs-nal.h>
 #include <util/darray.h>
 #include <util/dstr.h>
+#include <util/vg-startup.h>
+
+#ifdef _WIN32
+#include "nvenc-receipt.h"
+
+// Inspect the very CUDA context supplied to nvEncOpenEncodeSessionEx, after
+// nvEncInitializeEncoder and surface allocation have both succeeded.
+static bool verify_opened_session(struct nvenc_data *enc, obs_data_t *settings)
+{
+	HMODULE cuda = GetModuleHandleW(L"nvcuda.dll");
+	if (!cuda)
+		return false;
+	tcuCtxGetDevice *get_device = (tcuCtxGetDevice *)GetProcAddress(cuda, "cuCtxGetDevice");
+	tcuDeviceGetLuid *get_luid = (tcuDeviceGetLuid *)GetProcAddress(cuda, "cuDeviceGetLuid");
+	if (!get_device || !get_luid || cu->cuCtxPushCurrent(enc->cu_ctx) != CUDA_SUCCESS)
+		return false;
+
+	CUdevice device;
+	LUID luid;
+	unsigned int mask = 0;
+	bool ok = get_device(&device) == CUDA_SUCCESS && get_luid((char *)&luid, &mask, device) == CUDA_SUCCESS && mask;
+	if (cu->cuCtxPopCurrent(NULL) != CUDA_SUCCESS || !ok)
+		return false;
+	const GUID *guid = &enc->params.encodeGUID;
+	const char *codec = IsEqualGUID(guid, &NV_ENC_CODEC_H264_GUID) ? "h264"
+			    : IsEqualGUID(guid, &NV_ENC_CODEC_HEVC_GUID) ? "hevc"
+			    : IsEqualGUID(guid, &NV_ENC_CODEC_AV1_GUID)  ? "av1"
+									 : NULL;
+	return codec && vg_nvenc_opened(settings, codec, &luid);
+}
+#endif
 
 /* ========================================================================= */
 
@@ -878,40 +909,40 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 		break;
 	}
 
-	if (!init_nvenc(encoder))
-		goto fail;
+#define NVENC_STEP(phase, call)                                \
+	do {                                                    \
+		const int64_t begin = vg_startup_begin();       \
+		const bool ok = (call);                         \
+		vg_startup_end(phase, begin, ok);                \
+		if (!ok)                                         \
+			goto fail;                               \
+	} while (0)
+	NVENC_STEP("nvenc.api", init_nvenc(encoder));
 
 #ifdef _WIN32
-	if (texture ? !d3d11_init(enc, settings) : !init_cuda(encoder))
-		goto fail;
+	NVENC_STEP("nvenc.device_api", texture ? d3d11_init(enc, settings) : init_cuda(encoder));
 #else
 	if (!init_cuda(encoder))
 		goto fail;
 #endif
 
-	if (NV_FAILED(nv_create_instance(&init)))
-		goto fail;
-
-	if (!cuda_ctx_init(enc, settings, texture))
-		goto fail;
-
-	if (!init_session(enc)) {
-		goto fail;
-	}
-	if (!init_encoder(enc, codec, settings, encoder)) {
-		goto fail;
-	}
-	if (!init_bitstreams(enc)) {
-		goto fail;
-	}
+	NVENC_STEP("nvenc.instance", !NV_FAILED(nv_create_instance(&init)));
+	NVENC_STEP("nvenc.context", cuda_ctx_init(enc, settings, texture));
+	NVENC_STEP("nvenc.session", init_session(enc));
+	NVENC_STEP("nvenc.encoder", init_encoder(enc, codec, settings, encoder));
+	NVENC_STEP("nvenc.bitstreams", init_bitstreams(enc));
 
 #ifdef _WIN32
-	if (texture ? !d3d11_init_textures(enc) : !cuda_init_surfaces(enc))
+	NVENC_STEP("nvenc.surfaces", texture ? d3d11_init_textures(enc) : cuda_init_surfaces(enc));
+	if (!texture && !verify_opened_session(enc, settings)) {
+		NV_FAIL("Cannot verify opened NVENC device or codec");
 		goto fail;
+	}
 #else
 	if (!cuda_init_surfaces(enc))
 		goto fail;
 #endif
+#undef NVENC_STEP
 
 	enc->codec = codec;
 
@@ -1038,6 +1069,8 @@ static void nvenc_destroy(void *data)
 	for (size_t i = 0; i < enc->bitstreams.num; i++) {
 		nv_bitstream_free(enc, &enc->bitstreams.array[i]);
 	}
+
+	/* Unmap and unregister inputs while their NVENC session is still alive. */
 #ifdef _WIN32
 	d3d11_free_textures(enc);
 #else

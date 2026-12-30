@@ -5,6 +5,7 @@
 #include <util/dstr.h>
 #include <obs-data.h>
 #include "file-updater.h"
+#include <util/vg-startup.h>
 
 #define warn(msg, ...) blog(LOG_WARNING, "%s" msg, info->log_prefix, ##__VA_ARGS__)
 #define info(msg, ...) blog(LOG_INFO, "%s" msg, info->log_prefix, ##__VA_ARGS__)
@@ -249,6 +250,7 @@ static bool init_update(struct update_info *info)
 	}
 
 	info->local_package = get_package(info->local, "package.json");
+	const int64_t cache_read = vg_startup_begin();
 	info->cache_package = get_package(info->cache, "package.json");
 
 	obs_data_t *metadata = get_package(info->cache, "meta.json");
@@ -267,6 +269,7 @@ static bool init_update(struct update_info *info)
 			dstr_free(&if_none_match);
 		}
 	}
+	vg_startup_end(info->etag_local ? "updater.etag" : "updater.no_etag", cache_read, info->cache_package != NULL);
 	obs_data_release(metadata);
 
 	dstr_copy(&user_agent, "User-Agent: ");

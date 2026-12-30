@@ -70,7 +70,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 mfxHDL QSV_Encoder_Internal::g_GFX_Handle = NULL;
 mfxU16 QSV_Encoder_Internal::g_numEncodersOpen = 0;
 
-QSV_Encoder_Internal::QSV_Encoder_Internal(mfxVersion &version, bool useTexAlloc)
+QSV_Encoder_Internal::QSV_Encoder_Internal(bool useTexAlloc)
 	: m_pmfxSurfaces(NULL),
 	  m_pmfxENC(NULL),
 	  m_nSPSBufferSize(1024),
@@ -80,72 +80,44 @@ QSV_Encoder_Internal::QSV_Encoder_Internal(mfxVersion &version, bool useTexAlloc
 	  m_nTaskIdx(0),
 	  m_nFirstSyncTask(0),
 	  m_outBitstream(),
-	  m_bUseD3D11(false),
-	  m_bUseTexAlloc(useTexAlloc),
-	  m_sessionData(NULL),
-	  m_ver(version)
+	  m_bUseTexAlloc(useTexAlloc)
 {
-	mfxVariant tempImpl;
-	mfxStatus sts;
-
-	mfxLoader loader = MFXLoad();
-	mfxConfig cfg = MFXCreateConfig(loader);
-
-	tempImpl.Type = MFX_VARIANT_TYPE_U32;
-	tempImpl.Data.U32 = MFX_IMPL_TYPE_HARDWARE;
-	MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.Impl", tempImpl);
-
-	tempImpl.Type = MFX_VARIANT_TYPE_U32;
-	tempImpl.Data.U32 = INTEL_VENDOR_ID;
-	MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.VendorID", tempImpl);
-#if defined(_WIN32)
-	m_bUseD3D11 = true;
+#ifdef _WIN32
+	// Both OBS input paths use video memory on the encoder side.
 	m_bUseTexAlloc = true;
-
-	tempImpl.Type = MFX_VARIANT_TYPE_U32;
-	tempImpl.Data.U32 = MFX_ACCEL_MODE_VIA_D3D11;
-	MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.AccelerationMode", tempImpl);
-#else
-	tempImpl.Type = MFX_VARIANT_TYPE_U32;
-	tempImpl.Data.U32 = MFX_ACCEL_MODE_VIA_VAAPI;
-	MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.AccelerationMode", tempImpl);
 #endif
-	sts = MFXCreateSession(loader, 0, &m_session);
-	if (sts == MFX_ERR_NONE) {
-		MFXQueryVersion(m_session, &version);
-		MFXClose(m_session);
-		MFXUnload(loader);
-
-		blog(LOG_INFO, "\tsurf:           %s", m_bUseTexAlloc ? "Texture" : "SysMem");
-
-		m_ver = version;
-		return;
-	}
 }
 
 QSV_Encoder_Internal::~QSV_Encoder_Internal()
 {
-	if (m_pmfxENC) {
-		ClearData();
-	}
+	ClearData();
 }
 
 mfxStatus QSV_Encoder_Internal::Open(qsv_param_t *pParams, enum qsv_codec codec)
 {
 	mfxStatus sts = MFX_ERR_NONE;
 
-	if (m_bUseD3D11 | m_bUseTexAlloc) {
+	if (m_bUseTexAlloc) {
 		// Use texture surface
 		sts = Initialize(m_ver, &m_session, &m_mfxAllocator, &g_GFX_Handle, false, codec, &m_sessionData);
 	} else {
 		sts = Initialize(m_ver, &m_session, NULL, NULL, false, codec, &m_sessionData);
 	}
 
-	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
+	if (sts != MFX_ERR_NONE) {
+		return sts;
+	}
+	sts = MFXQueryVersion(m_session, &m_ver);
+	if (sts != MFX_ERR_NONE) {
+		return sts;
+	}
 
+	blog(LOG_INFO, "\tsurf:           %s\n\tversion:        %u.%u", m_bUseTexAlloc ? "Texture" : "SysMem",
+	     unsigned(m_ver.Major), unsigned(m_ver.Minor));
 	m_pmfxENC = new MFXVideoENCODE(m_session);
 
 	InitParams(pParams, codec);
+	const mfxU32 expected_codec = m_mfxEncParams.mfx.CodecId;
 	sts = m_pmfxENC->Query(&m_mfxEncParams, &m_mfxEncParams);
 	MSDK_IGNORE_MFX_STS(sts, MFX_WRN_INCOMPATIBLE_VIDEO_PARAM);
 	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
@@ -154,15 +126,23 @@ mfxStatus QSV_Encoder_Internal::Open(qsv_param_t *pParams, enum qsv_codec codec)
 	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
 
 	sts = m_pmfxENC->Init(&m_mfxEncParams);
+	if (sts == MFX_WRN_PARTIAL_ACCELERATION) {
+		return sts;
+	}
 	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
 
 	sts = GetVideoParam(codec);
 	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
 
+	if (!expected_codec || m_parameter.mfx.CodecId != expected_codec) {
+		return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
+	}
+
 	sts = InitBitstream();
 	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
 
 	if (sts >= MFX_ERR_NONE) {
+		m_opened = true;
 		g_numEncodersOpen++;
 	}
 	return sts;
@@ -241,7 +221,7 @@ mfxStatus QSV_Encoder_Internal::InitParams(qsv_param_t *pParams, enum qsv_codec 
 	m_mfxEncParams.mfx.FrameInfo.CropH = pParams->nHeight;
 	m_mfxEncParams.mfx.GopRefDist = pParams->nbFrames + 1;
 
-	mfxPlatform platform;
+	mfxPlatform platform{};
 	MFXVideoCORE_QueryPlatform(m_session, &platform);
 
 	PRAGMA_WARN_PUSH
@@ -502,7 +482,8 @@ mfxStatus QSV_Encoder_Internal::AllocateSurfaces()
 
 		m_nSurfNum = m_mfxResponse.NumFrameActual;
 
-		m_pmfxSurfaces = new mfxFrameSurface1 *[m_nSurfNum];
+		m_pmfxSurfaces = new mfxFrameSurface1 *[m_nSurfNum] {
+		};
 		MSDK_CHECK_POINTER(m_pmfxSurfaces, MFX_ERR_MEMORY_ALLOC);
 
 		for (int i = 0; i < m_nSurfNum; i++) {
@@ -518,7 +499,8 @@ mfxStatus QSV_Encoder_Internal::AllocateSurfaces()
 		mfxU32 surfaceSize = width * height * bitsPerPixel / 8;
 		m_nSurfNum = EncRequest.NumFrameSuggested;
 
-		m_pmfxSurfaces = new mfxFrameSurface1 *[m_nSurfNum];
+		m_pmfxSurfaces = new mfxFrameSurface1 *[m_nSurfNum] {
+		};
 		for (int i = 0; i < m_nSurfNum; i++) {
 			m_pmfxSurfaces[i] = new mfxFrameSurface1;
 			memset(m_pmfxSurfaces[i], 0, sizeof(mfxFrameSurface1));
@@ -540,8 +522,7 @@ mfxStatus QSV_Encoder_Internal::AllocateSurfaces()
 mfxStatus QSV_Encoder_Internal::GetVideoParam(enum qsv_codec codec)
 {
 	memset(&m_parameter, 0, sizeof(m_parameter));
-	mfxExtCodingOptionSPSPPS opt;
-	memset(&m_parameter, 0, sizeof(m_parameter));
+	mfxExtCodingOptionSPSPPS opt{};
 	opt.Header.BufferId = MFX_EXTBUFF_CODING_OPTION_SPSPPS;
 	opt.Header.BufferSz = sizeof(mfxExtCodingOptionSPSPPS);
 
@@ -569,6 +550,8 @@ mfxStatus QSV_Encoder_Internal::GetVideoParam(enum qsv_codec codec)
 	m_parameter.NumExtParam = (mfxU16)extendedBuffers.size();
 
 	mfxStatus sts = m_pmfxENC->GetVideoParam(&m_parameter);
+	m_parameter.ExtParam = nullptr;
+	m_parameter.NumExtParam = 0;
 	MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
 
 	if (codec == QSV_CODEC_HEVC) {
@@ -603,6 +586,9 @@ void QSV_Encoder_Internal::GetVpsSpsPps(mfxU8 **pVPSBuf, mfxU8 **pSPSBuf, mfxU8 
 
 mfxStatus QSV_Encoder_Internal::InitBitstream()
 {
+	if (!m_parameter.AsyncDepth || !m_parameter.mfx.BufferSizeInKB) {
+		return MFX_ERR_INVALID_VIDEO_PARAM;
+	}
 	m_nTaskPool = m_parameter.AsyncDepth;
 	m_nFirstSyncTask = 0;
 
@@ -882,23 +868,21 @@ mfxStatus QSV_Encoder_Internal::Drain()
 
 mfxStatus QSV_Encoder_Internal::ClearData()
 {
-	mfxStatus sts = MFX_ERR_NONE;
-	sts = Drain();
+	const mfxStatus sts = Drain();
 
-	if (m_pmfxENC) {
-		sts = m_pmfxENC->Close();
-		delete m_pmfxENC;
-		m_pmfxENC = NULL;
-	}
-
-	if (m_bUseTexAlloc) {
+	// MFXVideoENCODE's destructor closes the component. Close the owning
+	// session separately, before releasing the shared D3D11 device.
+	delete m_pmfxENC;
+	m_pmfxENC = nullptr;
+	if (m_bUseTexAlloc && m_mfxResponse.mids) {
 		m_mfxAllocator.Free(m_mfxAllocator.pthis, &m_mfxResponse);
+		m_mfxResponse = {};
 	}
 
 	if (m_pmfxSurfaces) {
 		for (int i = 0; i < m_nSurfNum; i++) {
-			if (!m_bUseTexAlloc) {
-				delete m_pmfxSurfaces[i]->Data.Y;
+			if (!m_bUseTexAlloc && m_pmfxSurfaces[i]) {
+				delete[] m_pmfxSurfaces[i]->Data.Y;
 			}
 
 			delete m_pmfxSurfaces[i];
@@ -908,7 +892,7 @@ mfxStatus QSV_Encoder_Internal::ClearData()
 
 	if (m_pTaskPool) {
 		for (int i = 0; i < m_nTaskPool; i++) {
-			delete m_pTaskPool[i].mfxBS.Data;
+			delete[] m_pTaskPool[i].mfxBS.Data;
 		}
 		MSDK_SAFE_DELETE_ARRAY(m_pTaskPool);
 	}
@@ -918,17 +902,22 @@ mfxStatus QSV_Encoder_Internal::ClearData()
 		m_outBitstream.Data = NULL;
 	}
 
-	if (sts >= MFX_ERR_NONE) {
-		g_numEncodersOpen--;
+#ifndef _WIN32
+	if (m_session) {
+		MFXClose(m_session);
 	}
-
-	if ((m_bUseTexAlloc) && (g_numEncodersOpen <= 0)) {
-		Release();
-		g_GFX_Handle = NULL;
-	}
-	MFXVideoENCODE_Close(m_session);
+#endif
 	ReleaseSessionData(m_sessionData);
-	m_sessionData = NULL;
+	m_sessionData = nullptr;
+	m_session = nullptr;
+	if (m_opened) {
+		g_numEncodersOpen--;
+		m_opened = false;
+	}
+	if (m_bUseTexAlloc && g_numEncodersOpen == 0 && g_GFX_Handle) {
+		Release();
+		g_GFX_Handle = nullptr;
+	}
 	return sts;
 }
 

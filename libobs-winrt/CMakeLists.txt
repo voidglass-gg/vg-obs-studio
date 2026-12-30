@@ -9,7 +9,7 @@ target_include_directories(libobs-winrt-headers INTERFACE "${CMAKE_CURRENT_SOURC
 add_library(libobs-winrt MODULE)
 add_library(OBS::libobs-winrt ALIAS libobs-winrt)
 
-target_sources(libobs-winrt PRIVATE winrt-capture.cpp winrt-capture.h winrt-dispatch.cpp winrt-dispatch.h owned-close-queue.hpp)
+target_sources(libobs-winrt PRIVATE winrt-capture.cpp winrt-capture.h winrt-dispatch.cpp winrt-dispatch.h owned-close-queue.hpp close-witness.hpp)
 
 target_precompile_headers(
   libobs-winrt
@@ -27,6 +27,9 @@ target_precompile_headers(
 )
 
 target_link_libraries(libobs-winrt PRIVATE OBS::libobs OBS::COMutils Dwmapi windowsapp)
+if(VOIDGLASS_TEST_FAULTS)
+  target_compile_definitions(libobs-winrt PRIVATE VOIDGLASS_TEST_FAULTS)
+endif()
 
 # FIXME: WinRT library headers trigger deprecation warning until OBS Studio uses C++20 or newer
 target_compile_definitions(libobs-winrt PRIVATE _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)

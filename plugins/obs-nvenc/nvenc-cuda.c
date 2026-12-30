@@ -1,5 +1,6 @@
 #include "nvenc-internal.h"
 #include "nvenc-helpers.h"
+#include <util/vg-startup.h>
 
 /*
  * NVENC implementation using CUDA context and arrays
@@ -28,7 +29,11 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 	if (gpu == -1)
 		gpu = 0;
 
-	CU_FAILED(cu->cuInit(0))
+	const int64_t init_begin = vg_startup_begin();
+	const CUresult initialized = cu->cuInit(0);
+	vg_startup_end("cuda.cuInit", init_begin, initialized == CUDA_SUCCESS);
+	if (!cuda_error_check(enc, initialized, __FUNCTION__, "cu->cuInit(0)"))
+		return false;
 	CU_FAILED(cu->cuDeviceGetCount(&count))
 	if (!count) {
 		NV_FAIL("No CUDA devices found");
@@ -80,7 +85,11 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 		debug("Loading up CUDA on device %u", device);
 	}
 #endif
-	CU_FAILED(cu->cuCtxCreate(&enc->cu_ctx, 0, device))
+	const int64_t create_begin = vg_startup_begin();
+	const CUresult created = cu->cuCtxCreate(&enc->cu_ctx, 0, device);
+	vg_startup_end("cuda.cuCtxCreate", create_begin, created == CUDA_SUCCESS);
+	if (!cuda_error_check(enc, created, __FUNCTION__, "cu->cuCtxCreate(&enc->cu_ctx, 0, device)"))
+		return false;
 	CU_FAILED(cu->cuCtxPopCurrent(NULL))
 
 	return true;
@@ -88,10 +97,8 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 
 void cuda_ctx_free(struct nvenc_data *enc)
 {
-	if (enc->cu_ctx) {
-		cu->cuCtxPopCurrent(NULL);
+	if (enc->cu_ctx)
 		cu->cuCtxDestroy(enc->cu_ctx);
-	}
 }
 
 /* ------------------------------------------------------------------------- */
@@ -99,7 +106,7 @@ void cuda_ctx_free(struct nvenc_data *enc)
 
 static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nvsurf)
 {
-	const bool p010 = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
+	const bool p010 = !enc->non_texture && obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
 	CUDA_ARRAY3D_DESCRIPTOR desc;
 	desc.Width = enc->cx;
 	desc.Height = enc->cy;
@@ -147,6 +154,7 @@ static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nv
 	}
 
 	if (NV_FAILED(nv.nvEncRegisterResource(enc->session, &res))) {
+		cu->cuArrayDestroy(nvsurf->tex);
 		return false;
 	}
 
@@ -170,41 +178,48 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 
 	da_reserve(enc->surfaces, enc->buf_count);
 
+	bool success = true;
 	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
 	for (uint32_t i = 0; i < enc->buf_count; i++) {
 		struct nv_cuda_surface buf;
 		if (!cuda_surface_init(enc, &buf)) {
-			return false;
+			success = false;
+			break;
 		}
 
 		da_push_back(enc->surfaces, &buf);
 	}
 	CU_FAILED(cu->cuCtxPopCurrent(NULL))
 
-	return true;
+	return success;
 }
 
-static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nvsurf)
+static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nvsurf, bool current)
 {
 	if (nvsurf->res) {
 		if (nvsurf->mapped_res) {
 			nv.nvEncUnmapInputResource(enc->session, nvsurf->mapped_res);
 		}
-		nv.nvEncUnregisterResource(enc->session, nvsurf->res);
-		cu->cuArrayDestroy(nvsurf->tex);
+		/* If NVENC still owns the array, leave it to context destruction after session teardown. */
+		const NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, nvsurf->res);
+		if (current && status == NV_ENC_SUCCESS)
+			cu->cuArrayDestroy(nvsurf->tex);
 	}
 }
 
 void cuda_free_surfaces(struct nvenc_data *enc)
 {
-	if (!enc->cu_ctx)
+	if (!enc->cu_ctx || !enc->surfaces.num)
 		return;
 
-	cu->cuCtxPushCurrent(enc->cu_ctx);
+	/* If binding fails, still retire the registrations through the session.
+	 * Leave the arrays to context destruction, preserving the caller's stack. */
+	const bool current = cu->cuCtxPushCurrent(enc->cu_ctx) == CUDA_SUCCESS;
 	for (size_t i = 0; i < enc->surfaces.num; i++) {
-		cuda_surface_free(enc, &enc->surfaces.array[i]);
+		cuda_surface_free(enc, &enc->surfaces.array[i], current);
 	}
-	cu->cuCtxPopCurrent(NULL);
+	if (current)
+		cu->cuCtxPopCurrent(NULL);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -213,77 +228,39 @@ void cuda_free_surfaces(struct nvenc_data *enc)
 static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surf)
 {
 	bool success = true;
-	size_t height = enc->cy;
-	size_t width = enc->cx;
+	size_t registered = 0;
+	const size_t planes = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444 ? 3 : 2;
+	const size_t heights[] = {enc->cy, planes == 3 ? enc->cy : enc->cy / 2, enc->cy};
 	CUDA_MEMCPY2D m = {0};
 
 	m.srcMemoryType = CU_MEMORYTYPE_HOST;
 	m.dstMemoryType = CU_MEMORYTYPE_ARRAY;
 	m.dstArray = surf->tex;
-	m.WidthInBytes = width;
-	m.Height = height;
+	m.WidthInBytes = enc->cx;
+	if (enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT)
+		m.WidthInBytes *= 2;
 
 	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
 
-	if (enc->surface_format == NV_ENC_BUFFER_FORMAT_NV12) {
-		/* Page-locks the host memory so that it can be DMAd directly
-		 * rather than CUDA doing an internal copy to page-locked
-		 * memory before actually DMA-ing to the GPU. */
-		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
-		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height / 2, 0))
-
-		m.srcPitch = frame->linesize[0];
-		m.srcHost = frame->data[0];
-		CU_FAILED(cu->cuMemcpy2D(&m))
-
-		m.srcPitch = frame->linesize[1];
-		m.srcHost = frame->data[1];
-		m.dstY += height;
-		m.Height /= 2;
-		CU_FAILED(cu->cuMemcpy2D(&m))
-	} else if (enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
-		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
-		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height / 2, 0))
-
-		// P010 lines are double the size (16 bit per pixel)
-		m.WidthInBytes *= 2;
-
-		m.srcPitch = frame->linesize[0];
-		m.srcHost = frame->data[0];
-		CU_FAILED(cu->cuMemcpy2D(&m))
-
-		m.srcPitch = frame->linesize[1];
-		m.srcHost = frame->data[1];
-		m.dstY += height;
-		m.Height /= 2;
-		CU_FAILED(cu->cuMemcpy2D(&m))
-	} else { // I444
-		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
-		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height, 0))
-		CU_CHECK(cu->cuMemHostRegister(frame->data[2], frame->linesize[2] * height, 0))
-
-		m.srcPitch = frame->linesize[0];
-		m.srcHost = frame->data[0];
-		CU_FAILED(cu->cuMemcpy2D(&m))
-
-		m.srcPitch = frame->linesize[1];
-		m.srcHost = frame->data[1];
-		m.dstY += height;
-		CU_FAILED(cu->cuMemcpy2D(&m))
-
-		m.srcPitch = frame->linesize[2];
-		m.srcHost = frame->data[2];
-		m.dstY += height;
-		CU_FAILED(cu->cuMemcpy2D(&m))
+	/* Pin only for this copy. A failed registration confers no ownership. */
+	for (; registered < planes; ++registered) {
+		const size_t bytes = frame->linesize[registered] * heights[registered];
+		CU_CHECK(cu->cuMemHostRegister(frame->data[registered], bytes, 0))
+	}
+	for (size_t i = 0; i < planes; ++i) {
+		m.srcPitch = frame->linesize[i];
+		m.srcHost = frame->data[i];
+		m.Height = heights[i];
+		CU_CHECK(cu->cuMemcpy2D(&m))
+		m.dstY += m.Height;
 	}
 
 unmap:
-	if (frame->data[0])
-		cu->cuMemHostUnregister(frame->data[0]);
-	if (frame->data[1])
-		cu->cuMemHostUnregister(frame->data[1]);
-	if (frame->data[2])
-		cu->cuMemHostUnregister(frame->data[2]);
+	while (registered) {
+		const CUresult result = cu->cuMemHostUnregister(frame->data[--registered]);
+		if (!cuda_error_check(enc, result, __FUNCTION__, "cu->cuMemHostUnregister"))
+			success = false;
+	}
 
 	CU_FAILED(cu->cuCtxPopCurrent(NULL))
 

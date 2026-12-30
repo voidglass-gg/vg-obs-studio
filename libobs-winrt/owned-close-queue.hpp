@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <condition_variable>
@@ -24,7 +25,7 @@ template<class Payload, class Policy, size_t Capacity, class OwnerRef = std::nul
 	static_assert(std::is_nothrow_move_assignable_v<Payload>);
 	static_assert(std::is_nothrow_move_constructible_v<OwnerRef>);
 	static_assert(noexcept(std::declval<Policy &>().Close(std::declval<Payload &>())));
-	enum class State { Free, Live, Pending, Closing };
+	enum class State { Free, Live, Deferred, Pending, Closing };
 	struct Slot {
 		Payload payload{};
 		OwnerRef owner_ref{nullptr};
@@ -37,8 +38,17 @@ template<class Payload, class Policy, size_t Capacity, class OwnerRef = std::nul
 	std::mutex mutex_;
 	std::condition_variable ready_, work_, drained_;
 	std::thread thread_;
+	std::atomic<bool> deferred_{false};
 	bool initialized_ = false, init_done_ = false, stopping_ = false, exited_ = true, joining_ = false;
 	uint64_t next_ticket_ = 0;
+
+	void PublishDeferredLocked() noexcept
+	{
+		for (auto &slot : slots_)
+			if (slot.state == State::Deferred)
+				slot.state = State::Pending;
+		deferred_.store(false);
+	}
 
 	bool EmptyLocked() const noexcept
 	{
@@ -116,7 +126,11 @@ public:
 		}
 		explicit operator bool() const noexcept { return index != Capacity; }
 	};
-	struct Counts { size_t live = 0, pending = 0, closing = 0; bool running = false; };
+	struct Counts {
+		size_t live = 0, pending = 0, closing = 0, deferred = 0;
+		bool running = false;
+		uint64_t closing_ticket = 0; // Single consumer. Zero when no Close is in flight.
+	};
 	explicit OwnedCloseQueue(Policy policy = {}) : policy_(std::move(policy)) {}
 	OwnedCloseQueue(const OwnedCloseQueue &) = delete;
 	OwnedCloseQueue &operator=(const OwnedCloseQueue &) = delete;
@@ -164,7 +178,10 @@ public:
 			}
 		return {};
 	}
-	template<class Transfer> void Retire(Lease &lease, Transfer transfer) noexcept
+	// Retain ownership immediately, even when the owner must finish the
+	// current graphics iteration before the worker may enter Close.
+	enum class Handoff { Immediate, NextTick };
+	template<class Transfer> void Retire(Lease &lease, Transfer transfer, Handoff when = Handoff::Immediate) noexcept
 	{
 		static_assert(std::is_nothrow_invocable_v<Transfer, Payload &>);
 		{
@@ -174,8 +191,23 @@ public:
 				std::terminate();
 			auto &slot = slots_[lease.index];
 			transfer(slot.payload); // Preallocated, empty destination; moves only.
-			slot.state = State::Pending;
 			lease.index = Capacity;
+			if (when == Handoff::NextTick && !stopping_) {
+				slot.state = State::Deferred;
+				deferred_.store(true);
+				return;
+			}
+			slot.state = State::Pending;
+		}
+		work_.notify_one();
+	}
+	void OwnerTick() noexcept
+	{
+		if (!deferred_.load())
+			return;
+		{
+			std::lock_guard lock(mutex_);
+			PublishDeferredLocked();
 		}
 		work_.notify_one();
 	}
@@ -186,8 +218,12 @@ public:
 		counts.running = initialized_ && !stopping_;
 		for (const auto &slot : slots_) {
 			counts.live += slot.state == State::Live;
+			counts.deferred += slot.state == State::Deferred;
 			counts.pending += slot.state == State::Pending;
-			counts.closing += slot.state == State::Closing;
+			if (slot.state == State::Closing) {
+				++counts.closing;
+				counts.closing_ticket = slot.ticket;
+			}
 		}
 		return counts;
 	}
@@ -227,6 +263,9 @@ public:
 		if (!thread_.joinable())
 			return true;
 		stopping_ = true;
+		// The graphics loop has ended. No future tick can be required,
+		// including for a concurrent retirement after this point.
+		PublishDeferredLocked();
 		work_.notify_all();
 		const bool within_deadline = drained_.wait_for(lock, deadline, [&] { return exited_; });
 		joining_ = true;

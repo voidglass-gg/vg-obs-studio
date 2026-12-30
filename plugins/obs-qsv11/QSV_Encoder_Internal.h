@@ -64,7 +64,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 class QSV_Encoder_Internal {
 public:
-	QSV_Encoder_Internal(mfxVersion &version, bool useTexAlloc);
+	explicit QSV_Encoder_Internal(bool useTexAlloc);
+	QSV_Encoder_Internal(const QSV_Encoder_Internal &) = delete;
+	QSV_Encoder_Internal &operator=(const QSV_Encoder_Internal &) = delete;
 	~QSV_Encoder_Internal();
 
 	mfxStatus Open(qsv_param_t *pParams, enum qsv_codec codec);
@@ -94,10 +96,10 @@ protected:
 	int GetFreeTaskIndex(Task *pTaskPool, mfxU16 nPoolSize);
 
 private:
-	mfxVersion m_ver;
-	mfxSession m_session;
-	void *m_sessionData;
-	mfxFrameAllocator m_mfxAllocator;
+	mfxVersion m_ver{};
+	mfxSession m_session = nullptr;
+	void *m_sessionData = nullptr;
+	mfxFrameAllocator m_mfxAllocator{};
 	mfxVideoParam m_mfxEncParams;
 	mfxFrameAllocResponse m_mfxResponse{};
 	mfxFrameSurface1 **m_pmfxSurfaces;
@@ -128,7 +130,7 @@ private:
 	int m_nTaskIdx;
 	int m_nFirstSyncTask;
 	mfxBitstream m_outBitstream;
-	bool m_bUseD3D11;
+	bool m_opened = false;
 	bool m_bUseTexAlloc;
 	static mfxU16 g_numEncodersOpen;
 	static mfxHDL g_GFX_Handle; // we only want one handle for all instances to use;

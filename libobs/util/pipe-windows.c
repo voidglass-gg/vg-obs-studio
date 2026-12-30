@@ -21,13 +21,202 @@
 #include "bmem.h"
 #include "dstr.h"
 #include "pipe.h"
+#define VG_PIPE_INTERNAL
+#include "vg-pipe-watch.h"
 
 struct os_process_pipe {
 	bool read_pipe;
+	bool exclusive_mux;
 	HANDLE handle;
 	HANDLE handle_err;
 	HANDLE process;
+	struct vg_pipe_watch *watch;
 };
+
+/* One writer per pipe. Odd tickets denote a WriteFile in progress. Never
+ * recycle a ticket while a selection can still refer to that operation. */
+#define VG_INPUT_CLOSED (-2LL)
+#define VG_ABANDONED (-1LL)
+#define VG_WRITE_NS 11500000000ULL
+#define VG_OPEN_NS 13000000000ULL
+#define VG_TAIL_NS 14000000000ULL
+#define VG_LIMIT_NS 17000000000ULL
+#define VG_RETRY_NS 18000000000ULL
+
+struct vg_pipe_watch {
+	volatile LONG64 ticket;
+	volatile LONG writer_returned;
+	volatile LONG *receipt;
+	const struct obs_output *owner;
+	uint64_t closed_ns;
+	uint64_t cut;
+	long epoch;
+	HANDLE armed;
+	HANDLE thread;
+	struct vg_pipe_watch *next;
+};
+
+/* Only registration, the first cut and unlink touch this list. No I/O,
+ * thread joins, graph callbacks or waits while holding its lock. */
+static SRWLOCK watch_lock = SRWLOCK_INIT;
+static struct vg_pipe_watch *watches;
+static volatile LONG uncertain_child;
+
+bool vg_watch_uncertain(void)
+{
+	return InterlockedCompareExchange(&uncertain_child, 0, 0) != 0;
+}
+
+static void arm_watch(struct vg_pipe_watch *w, uint64_t cut)
+{
+	if (!w->cut) {
+		w->cut = cut;
+		SetEvent(w->armed);
+	}
+}
+
+/* Lookup by output identity, never through the muxer's mutable pipe pointer.
+ * The owner cannot be reused until after unlink and join. */
+void vg_watch_stop(const struct obs_output *output)
+{
+	const uint64_t now = os_gettime_ns();
+	AcquireSRWLockExclusive(&watch_lock);
+	for (struct vg_pipe_watch *w = watches; w; w = w->next)
+		if (w->owner == output)
+			arm_watch(w, now);
+	ReleaseSRWLockExclusive(&watch_lock);
+}
+
+void vg_watch_cut(long epoch, uint64_t cut)
+{
+	AcquireSRWLockExclusive(&watch_lock);
+	for (struct vg_pipe_watch *w = watches; w; w = w->next) {
+		if (epoch && w->epoch == epoch)
+			arm_watch(w, cut);
+	}
+	ReleaseSRWLockExclusive(&watch_lock);
+}
+
+static bool wait_child_until(HANDLE process, uint64_t due)
+{
+	for (;;) {
+		uint64_t now = os_gettime_ns();
+		DWORD ms = now < due ? (DWORD)((due - now + 999999) / 1000000) : 0;
+		DWORD result = WaitForSingleObject(process, ms);
+		if (result != WAIT_TIMEOUT)
+			return result == WAIT_OBJECT_0;
+		if (!ms)
+			return false;
+	}
+}
+
+static DWORD WINAPI watch_child(void *arg)
+{
+	os_process_pipe_t *pp = arg;
+	struct vg_pipe_watch *w = pp->watch;
+	HANDLE events[] = {pp->process, w->armed};
+	if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
+		return 0;
+
+	const uint64_t cut = w->cut;
+	/* Keep the graph's earlier write/EOF policy. Ordinary STOP must
+	 * tolerate a recoverable 14 s suspension (late group verdict). */
+	uint64_t due = cut + (w->epoch ? VG_WRITE_NS : VG_LIMIT_NS);
+	while (!wait_child_until(pp->process, due)) {
+		const LONG64 ticket = InterlockedCompareExchange64(&w->ticket, 0, 0);
+		const uint64_t now = os_gettime_ns();
+		if (w->epoch && ticket == VG_INPUT_CLOSED) {
+			/* CloseHandle completed. Only process exit and the muxer's
+			 * normal file checks can establish successful finalization. */
+			const uint64_t start = w->closed_ns > cut ? w->closed_ns : cut;
+			due = start + VG_TAIL_NS;
+			if (due > cut + VG_LIMIT_NS)
+				due = cut + VG_LIMIT_NS;
+			if (now < due)
+				continue;
+		} else if (w->epoch && !(ticket & 1) && now < cut + VG_OPEN_NS) {
+			due = now + 10000000ULL;
+			continue;
+		}
+
+		/* Do not transfer a stale decision to the next write or to EOF. */
+		if (InterlockedCompareExchange64(&w->ticket, VG_ABANDONED, ticket) != ticket) {
+			due = now;
+			continue;
+		}
+		/* A granted VGCT1 transaction must finish before the helper
+		 * releases the file guards. No lock is held across its callback. */
+		while (w->receipt && InterlockedCompareExchange(w->receipt, -1, 0) == 1) {
+			if (WaitForSingleObject(pp->process, 10) == WAIT_OBJECT_0)
+				return 0;
+		}
+		/* The process handle belongs to this pipe until our join. A
+		 * successful request is not an acknowledgement of completion. */
+		TerminateProcess(pp->process, ERROR_OPERATION_ABORTED);
+		if (!wait_child_until(pp->process, cut + VG_RETRY_NS)) {
+			TerminateProcess(pp->process, ERROR_OPERATION_ABORTED);
+			if (WaitForSingleObject(pp->process, 1000) != WAIT_OBJECT_0) {
+				InterlockedExchange(&uncertain_child, 1);
+				/* The writer retains the handle until this thread returns.
+				 * Cover selection just before entry to synchronous WriteFile. */
+				if (ticket >= 0 && (ticket & 1)) {
+					while (!InterlockedCompareExchange(&w->writer_returned, 0, 0)) {
+						CancelIoEx(pp->handle, NULL);
+						Sleep(1);
+					}
+				}
+			}
+		}
+		return 0;
+	}
+	return 0;
+}
+
+/* Called before the pipe is exposed to its writer, on the same control
+ * thread that commits the graph and later publishes its first cut. */
+bool vg_watch_attach(os_process_pipe_t *pp, long epoch, const struct obs_output *output, volatile long *receipt)
+{
+	pp->exclusive_mux = true;
+	struct vg_pipe_watch *w = bzalloc(sizeof(*w));
+	pp->watch = w;
+	w->epoch = epoch;
+	w->owner = output;
+	w->receipt = receipt;
+	w->armed = CreateEventW(NULL, TRUE, FALSE, NULL);
+	if (w->armed)
+		w->thread = CreateThread(NULL, 0, watch_child, pp, 0, NULL);
+	if (!w->thread) {
+		if (w->armed)
+			CloseHandle(w->armed);
+		pp->watch = NULL;
+		bfree(w);
+		return false;
+	}
+	AcquireSRWLockExclusive(&watch_lock);
+	w->next = watches;
+	watches = w;
+	ReleaseSRWLockExclusive(&watch_lock);
+	return true;
+}
+
+static bool watch_abandoned(struct vg_pipe_watch *w)
+{
+	AcquireSRWLockExclusive(&watch_lock);
+	struct vg_pipe_watch **link = &watches;
+	while (*link != w)
+		link = &(*link)->next;
+	*link = w->next;
+	ReleaseSRWLockExclusive(&watch_lock);
+
+	/* Armed before unlink. The watcher owns the process deadline. */
+	WaitForSingleObject(w->thread, INFINITE);
+	const bool abandoned = w->ticket == VG_ABANDONED;
+	CloseHandle(w->thread);
+	CloseHandle(w->armed);
+	bfree(w);
+	return abandoned;
+}
+
 
 static bool create_pipe(HANDLE *input, HANDLE *output)
 {
@@ -125,6 +314,8 @@ os_process_pipe_t *os_process_pipe_create(const char *cmd_line, const char *type
 	}
 
 	pp = bmalloc(sizeof(*pp));
+	pp->exclusive_mux = false;
+	pp->watch = NULL;
 
 	pp->handle = read_pipe ? input : output;
 	pp->read_pipe = read_pipe;
@@ -222,9 +413,23 @@ bool os_process_pipe_close_input(os_process_pipe_t *pp)
 	if (!pp || pp->read_pipe)
 		return false;
 
+	/* Failure can precede STOP. Arm before waiting for stderr or exit. */
+	struct vg_pipe_watch *w = pp->watch;
+	if (w)
+		vg_watch_stop(w->owner);
 	HANDLE input = pp->handle;
 	pp->handle = NULL;
-	return !input || CloseHandle(input);
+	if (!input)
+		return true;
+	if (!CloseHandle(input))
+		return false;
+	if (w) {
+		w->closed_ns = os_gettime_ns();
+		const LONG64 ticket = InterlockedCompareExchange64(&w->ticket, 0, 0);
+		if (ticket >= 0)
+			InterlockedCompareExchange64(&w->ticket, VG_INPUT_CLOSED, ticket);
+	}
+	return true;
 }
 
 int os_process_pipe_destroy(os_process_pipe_t *pp)
@@ -234,15 +439,28 @@ int os_process_pipe_destroy(os_process_pipe_t *pp)
 	if (pp) {
 		DWORD code;
 
-		if (pp->handle)
+		if (pp->exclusive_mux)
+			os_process_pipe_close_input(pp);
+		else if (pp->handle)
 			CloseHandle(pp->handle);
 		CloseHandle(pp->handle_err);
 
-		if (WaitForSingleObject(pp->process, INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(pp->process, &code))
+		/* Failed setup has no reader and may not even have a watcher. */
+		if (pp->exclusive_mux && !pp->watch)
+			TerminateProcess(pp->process, ERROR_OPERATION_ABORTED);
+		const DWORD wait = pp->exclusive_mux ? (pp->watch ? 0 : 1000) : INFINITE;
+		const bool abandoned = pp->watch && watch_abandoned(pp->watch);
+		if (WaitForSingleObject(pp->process, wait) != WAIT_OBJECT_0) {
+			if (pp->exclusive_mux)
+				InterlockedExchange(&uncertain_child, 1);
+			ret = -1;
+		} else if (GetExitCodeProcess(pp->process, &code))
 			ret = (int)code;
 		else
 			ret = -1;
 
+		if (abandoned && !ret)
+			ret = -1;
 		CloseHandle(pp->process);
 		bfree(pp);
 	}
@@ -279,6 +497,25 @@ size_t os_process_pipe_read_err(os_process_pipe_t *pp, uint8_t *data, size_t len
 		return 0;
 	}
 
+	if (pp->watch) {
+		/* This pipe has a sole reader. Never enter an empty synchronous
+		 * read: an unconfirmed child can still own stderr after timeout.
+		 * Drain bytes buffered before a confirmed exit, including VGCT1. */
+		bool done = false;
+		for (;;) {
+			DWORD ready = 0;
+			if (!PeekNamedPipe(pp->handle_err, NULL, 0, NULL, &ready, NULL))
+				return 0;
+			if (ready) {
+				if (len > ready)
+					len = ready;
+				break;
+			}
+			if (done)
+				return 0;
+			done = WaitForSingleObject(pp->watch->thread, 20) != WAIT_TIMEOUT;
+		}
+	}
 	success = !!ReadFile(pp->handle_err, data, (DWORD)len, &bytes_read, NULL);
 	if (success && bytes_read) {
 		return bytes_read;
@@ -300,7 +537,20 @@ size_t os_process_pipe_write(os_process_pipe_t *pp, const uint8_t *data, size_t 
 		return 0;
 	}
 
+	struct vg_pipe_watch *w = pp->watch;
+	LONG64 ticket = 0;
+	if (w) {
+		ticket = InterlockedCompareExchange64(&w->ticket, 0, 0);
+		if (ticket < 0 || (ticket & 1) ||
+		    InterlockedCompareExchange64(&w->ticket, ticket + 1, ticket) != ticket)
+			return 0;
+	}
 	success = !!WriteFile(pp->handle, data, (DWORD)len, &bytes_written, NULL);
+	if (w && InterlockedCompareExchange64(&w->ticket, ticket + 2, ticket + 1) != ticket + 1) {
+		InterlockedExchange(&w->writer_returned, 1);
+		WaitForSingleObject(w->thread, INFINITE);
+		return 0;
+	}
 	if (success && bytes_written) {
 		return bytes_written;
 	}

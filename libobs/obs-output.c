@@ -22,6 +22,16 @@
 #include "graphics/math-extra.h"
 #include "obs.h"
 #include "obs-internal.h"
+
+#define VGDX_STREAM L"queue"
+#define VGDX_CAPACITY 65536
+#include "obs-vg-trace.h"
+#include "util/vg-startup.h"
+#ifdef _WIN32
+#define VG_PIPE_INTERNAL
+#include "util/vg-pipe-watch.h"
+#endif
+
 #include "obs-av1.h"
 #include "obs-video-resume.h"
 
@@ -46,6 +56,11 @@ static inline bool reconnecting(const struct obs_output *output)
 static inline bool stopping(const struct obs_output *output)
 {
 	return os_event_try(output->stopping_event) == EAGAIN;
+}
+
+static inline bool vg_file_capture(const struct obs_output *output)
+{
+	return output->vg_exclusive_file && !output->delay_sec;
 }
 
 static inline bool delay_active(const struct obs_output *output)
@@ -198,6 +213,33 @@ static bool init_output_handlers(struct obs_output *output, const char *name, ob
 	return true;
 }
 
+static void vg_interleave_joined(void *param)
+{
+	UNUSED_PARAMETER(param);
+	VGDX("ixJoined", param, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+/* Recorder control thread only, after requesting stop and before dropping
+ * the owner's reference. The task owns an OBS reference, but not the
+ * Recorder's packet observer or signal context. The capture thread can
+ * signal stopping_event before the task has returned from signal_stop. */
+static void vg_join_interleave(void *param, calldata_t *cd)
+{
+	UNUSED_PARAMETER(cd);
+	obs_output_t *out = param;
+	if (obs_in_task_thread(OBS_TASK_DESTROY))
+		return;
+
+	/* Same capture fence as obs_output_destroy, while the owner is alive.
+	 * No further encoder deliveries can start after this fence. */
+	os_event_wait(out->stopping_event);
+	/* Always fence the companion MKA: its EOF can already be in
+	 * signal_stop before DONE. Fence A/V from RENDER onward as well:
+	 * vg_dispatch can clear before the task drops its reference. */
+	if (!flag_video(out) || os_atomic_load_long(&obs->audio.drain.phase) >= VG_RENDER)
+		obs_queue_task(OBS_TASK_DESTROY, vg_interleave_joined, out, true);
+}
+
 obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *settings, obs_data_t *hotkey_data)
 {
 	const struct obs_output_info *info = find_output(id);
@@ -205,11 +247,21 @@ obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *se
 	int ret;
 
 	output = bzalloc(sizeof(struct obs_output));
+	if (strcmp(id, "ffmpeg_muxer") == 0 || strcmp(id, "voidglass_mka_muxer") == 0) {
+		output->vg_epoch = os_atomic_load_long(&obs->audio.drain.epoch);
+#ifdef _WIN32
+		output->vg_exclusive_file = strcmp(id, "voidglass_mka_muxer") == 0 ||
+					    (settings && obs_data_get_bool(settings, "voidglass_exclusive"));
+#endif
+	}
+	pthread_mutex_init_value(&output->vg_stop_mutex);
 	pthread_mutex_init_value(&output->interleaved_mutex);
 	pthread_mutex_init_value(&output->delay_mutex);
 	pthread_mutex_init_value(&output->pause.mutex);
 	pthread_mutex_init_value(&output->pkt_callbacks_mutex);
 
+	if (output->vg_exclusive_file && pthread_mutex_init(&output->vg_stop_mutex, NULL) != 0)
+		goto fail;
 	if (pthread_mutex_init(&output->interleaved_mutex, NULL) != 0)
 		goto fail;
 	if (pthread_mutex_init(&output->delay_mutex, NULL) != 0)
@@ -220,10 +272,12 @@ obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *se
 		goto fail;
 	if (os_event_init(&output->stopping_event, OS_EVENT_TYPE_MANUAL) != 0)
 		goto fail;
+
+	/* A partially constructed output has no capture thread to signal
+	 * this event. The failure path also goes through obs_output_destroy. */
+	os_event_signal(output->stopping_event);
 	if (!init_output_handlers(output, name, settings, hotkey_data))
 		goto fail;
-
-	os_event_signal(output->stopping_event);
 
 	if (!info) {
 		blog(LOG_ERROR, "Output ID '%s' not found", id);
@@ -254,6 +308,8 @@ obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *se
 
 	if (info)
 		output->context.data = info->create(output->context.settings, output);
+	if (output->vg_epoch && flag_audio(output))
+		proc_handler_add(output->context.procs, "void vg_lab_join_interleave()", vg_join_interleave, output);
 	if (!output->context.data)
 		blog(LOG_ERROR, "Failed to create output '%s'!", name);
 
@@ -340,6 +396,8 @@ void obs_output_destroy(obs_output_t *output)
 		clear_raw_audio_buffers(output);
 
 		os_event_destroy(output->stopping_event);
+		if (output->vg_exclusive_file)
+			pthread_mutex_destroy(&output->vg_stop_mutex);
 		pthread_mutex_destroy(&output->pause.mutex);
 		pthread_mutex_destroy(&output->interleaved_mutex);
 		pthread_mutex_destroy(&output->delay_mutex);
@@ -373,11 +431,6 @@ bool obs_output_actual_start(obs_output_t *output)
 
 	if (output->context.data)
 		success = output->info.start(output->context.data);
-
-	if (success) {
-		output->starting_drawn_count = obs->video.total_frames;
-		output->starting_lagged_count = obs->video.lagged_frames;
-	}
 
 	if (os_atomic_load_long(&output->delay_restart_refs))
 		os_atomic_dec_long(&output->delay_restart_refs);
@@ -427,10 +480,10 @@ static inline bool data_active(struct obs_output *output)
 
 static void log_frame_info(struct obs_output *output)
 {
-	struct obs_core_video *video = &obs->video;
-
-	uint32_t drawn = video->total_frames - output->starting_drawn_count;
-	uint32_t lagged = video->lagged_frames - output->starting_lagged_count;
+	const struct obs_render_counts start = obs_render_load(&output->starting_render_counts);
+	const struct obs_render_counts end = obs_render_load(&obs->video.render_counts);
+	uint32_t drawn = end.total - start.total;
+	uint32_t lagged = end.lagged - start.lagged;
 
 	int dropped = obs_output_get_frames_dropped(output);
 	int total = output->total_frames;
@@ -478,12 +531,31 @@ void obs_output_actual_stop(obs_output_t *output, bool force, uint64_t ts)
 	bool call_stop = true;
 	bool was_reconnecting = false;
 
+#ifdef _WIN32
+	/* Includes forced stop and destruction. Arm before unpause can
+	 * contend with an encoder blocked in a synchronous pipe write. */
+	if (vg_file_capture(output))
+		vg_watch_stop(output);
+#endif
 	if (stopping(output) && !force)
 		return;
 
 	obs_output_pause(output, false);
 
-	os_event_reset(output->stopping_event);
+	if (vg_file_capture(output)) {
+		/* A pipe failure may have completed during "stopping" or unpause.
+		 * Only a live capture can owe us another signal. The terminal
+		 * claimant clears data_active under this same lock before teardown. */
+		pthread_mutex_lock(&output->vg_stop_mutex);
+		bool claimed = active(output) && data_active(output) && (force || !stopping(output));
+		if (claimed)
+			os_event_reset(output->stopping_event);
+		pthread_mutex_unlock(&output->vg_stop_mutex);
+		if (!claimed)
+			return;
+	} else {
+		os_event_reset(output->stopping_event);
+	}
 
 	was_reconnecting = reconnecting(output) && !delay_active(output);
 	if (reconnecting(output)) {
@@ -548,7 +620,20 @@ void obs_output_stop(obs_output_t *output)
 		obs_output_delay_stop(output);
 	} else if (!stopping(output)) {
 		do_output_signal(output, "stopping");
-		obs_output_actual_stop(output, false, os_gettime_ns());
+		struct vg_drain *d = &obs->audio.drain;
+		const bool common = output->vg_epoch && output->vg_epoch == os_atomic_load_long(&d->epoch) &&
+				    os_atomic_load_long(&d->phase) >= VG_CLOSING;
+		if (common) {
+			calldata_t cd = {0};
+			calldata_set_int(&cd, "cut", d->cut);
+			bool bound = proc_handler_call(output->context.procs, "vg_lab_mux_cut", &cd);
+			calldata_free(&cd);
+			if (!bound) {
+				obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
+				return;
+			}
+		}
+		obs_output_actual_stop(output, false, common ? d->cut : os_gettime_ns());
 	}
 }
 
@@ -558,7 +643,8 @@ void obs_output_force_stop(obs_output_t *output)
 		return;
 
 	if (!stopping(output)) {
-		output->stop_code = 0;
+		if (!vg_file_capture(output))
+			output->stop_code = 0;
 		do_output_signal(output, "stopping");
 	}
 	obs_output_actual_stop(output, true, 0);
@@ -1484,6 +1570,52 @@ static inline void apply_interleaved_packet_offset(struct obs_output *output, st
 	out->dts_usec = packet_dts_usec(out);
 }
 
+/* A companion MKA on an A/V graph has no video packet to cross the
+ * threshold. Dispatch EOF after all mixes, outside the connection and
+ * enumeration locks. Destruction is already joined by Recorder cleanup. */
+struct vg_mux_end {
+	long epoch;
+	uint64_t cut;
+	bool failed;
+	obs_output_t *output;
+};
+
+static void vg_mux_end_task(void *param)
+{
+	struct vg_mux_end *end = param;
+	obs_output_t *out = end->output;
+	if (active(out) && out->vg_epoch == end->epoch && stopping(out)) {
+		calldata_t cd = {0};
+		calldata_set_int(&cd, "cut", end->cut);
+		calldata_set_bool(&cd, "failed", end->failed);
+		if (!proc_handler_call(out->context.procs, "vg_lab_mka_eof", &cd))
+			obs_output_signal_stop(out, OBS_OUTPUT_ENCODE_ERROR);
+		calldata_free(&cd);
+	}
+	obs_output_release(out);
+	bfree(end);
+}
+
+static bool vg_queue_mux_end(void *param, obs_output_t *out)
+{
+	const struct vg_mux_end *end = param;
+	if (out->vg_epoch == end->epoch && !flag_video(out) && active(out) && stopping(out)) {
+		obs_output_t *ref = obs_output_get_ref(out);
+		if (ref) {
+			struct vg_mux_end *task = bmemdup(end, sizeof(*end));
+			task->output = ref;
+			obs_queue_task(OBS_TASK_DESTROY, vg_mux_end_task, task, false);
+		}
+	}
+	return true;
+}
+
+void vg_audio_only_eof(long epoch, uint64_t cut, bool failed)
+{
+	struct vg_mux_end end = {.epoch = epoch, .cut = cut, .failed = failed};
+	obs_enum_outputs(vg_queue_mux_end, &end);
+}
+
 static inline bool has_higher_opposing_ts(struct obs_output *output, struct encoder_packet *packet)
 {
 	bool has_higher = true;
@@ -1494,6 +1626,11 @@ static inline bool has_higher_opposing_ts(struct obs_output *output, struct enco
 		has_higher = has_higher && output->highest_video_ts[i] > packet->dts_usec;
 	}
 
+	/* All AAC producers reached EOF. Video can now advance to the real
+	 * mux stop threshold without a synthetic audio packet after STOP. */
+	if (output->vg_epoch && output->vg_epoch == os_atomic_load_long(&obs->audio.drain.epoch) &&
+	    os_atomic_load_long(&obs->audio.drain.phase) == VG_DONE)
+		return has_higher;
 	return packet->type == OBS_ENCODER_AUDIO ? has_higher
 						 : (has_higher && output->highest_audio_ts > packet->dts_usec);
 }
@@ -1710,13 +1847,51 @@ static void notify_packet_callbacks(struct obs_output *output, struct encoder_pa
 	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
 }
 
-static inline void send_interleaved(struct obs_output *output)
+/* Only the Recorder's committed A/V stop may transfer
+ * dispatch to the existing deferred task queue. The epoch is fixed at
+ * output creation; DONE publishes the immutable result and cutoff. */
+static bool vg_finalizing(struct obs_output *out)
 {
-	struct encoder_packet out = output->interleaved_packets.array[0];
+	struct vg_drain *d = &obs->audio.drain;
+	return out->vg_epoch && os_atomic_load_long(&d->phase) == VG_DONE &&
+	       os_atomic_load_long(&d->epoch) == out->vg_epoch &&
+	       active(out) && data_active(out) && stopping(out) && !out->active_delay_ns;
+}
+
+struct vg_lock_sample {
+	uint64_t request, acquired;
+	bool task;
+};
+
+static inline void vg_enter(struct obs_output *out, struct vg_lock_sample *sample, bool task)
+{
+	sample->task = task;
+#ifdef _WIN32
+	sample->request = vgdx_on() ? os_gettime_ns() : 0;
+#else
+	sample->request = 0;
+#endif
+	pthread_mutex_lock(&out->interleaved_mutex);
+	sample->acquired = sample->request ? os_gettime_ns() : 0;
+}
+
+static inline void vg_leave(struct obs_output *out, const struct vg_lock_sample *sample)
+{
+	if (sample->request)
+		VGDX("ixLock", out, sample->task, sample->request, sample->acquired, os_gettime_ns(),
+		     out->interleaved_packets.num, 0, 0, 0);
+	pthread_mutex_unlock(&out->interleaved_mutex);
+}
+
+static inline void deliver_interleaved(struct obs_output *output, size_t index, const struct vg_lock_sample *deferred)
+{
+	struct encoder_packet out = output->interleaved_packets.array[index];
 	struct encoder_packet_time ept_local = {0};
 	bool found_ept = false;
 
-	da_erase(output->interleaved_packets, 0);
+	VGDX("out", output, out.encoder, out.type, out.pts, out.sys_dts_usec, out.dts_usec,
+	     output->interleaved_packets.num, index, out.track_idx);
+	da_erase(output->interleaved_packets, index);
 
 	if (out.type == OBS_ENCODER_VIDEO) {
 		output->total_frames++;
@@ -1776,10 +1951,146 @@ static inline void send_interleaved(struct obs_output *output)
 	 * each one. The caption track logic further above should
 	 * eventually migrate to the packet callback mechanism.
 	 */
+	if (deferred)
+		vg_leave(output, deferred);
 	notify_packet_callbacks(output, &out, found_ept ? &ept_local : NULL);
 
 	output->info.encoded_packet(output->context.data, &out);
 	obs_encoder_packet_release(&out);
+}
+
+#ifdef _WIN32
+/* Ordinary exclusive MKV. No drain graph, no retiming. Each AAC track is
+ * ordered by sample index. Its first wholly exterior unit witnesses that
+ * every overlapping unit has left the encoder. The actual video threshold
+ * is only a close signal, even if it sorts before the last audio payload. */
+static bool vg_after_file_cut(const struct encoder_packet *p, uint64_t cut)
+{
+	if (p->type == OBS_ENCODER_AUDIO) {
+		if (p->audio_encoder_pts < 0)
+			return false;
+		if (p->audio_sample_timestamp)
+			return p->audio_sample_timestamp >= cut;
+		/* Initial buffered audio can predate PCM clock observations. */
+	}
+	return p->sys_dts_usec >= (int64_t)(cut / 1000);
+}
+
+static bool vg_file_ready(const struct encoder_packet *packets, size_t count, uint64_t cut, unsigned tracks)
+{
+	bool video = false;
+	for (size_t i = 0; i < count; ++i) {
+		const struct encoder_packet *p = &packets[i];
+		if (!vg_after_file_cut(p, cut))
+			continue;
+		if (p->type == OBS_ENCODER_VIDEO)
+			video = true;
+		else if (p->track_idx < MAX_AUDIO_MIXES)
+			tracks &= ~(1u << p->track_idx);
+		if (video && !tracks)
+			return true;
+	}
+	return false;
+}
+
+/* Called under interleaved_mutex after insertion, including when there is
+ * no opposing-DTS credit. Once both frontiers exist no earlier payload
+ * can still arrive. Drain that finite prefix on this very callback. */
+static void vg_file_send(struct obs_output *out, uint64_t cut, unsigned tracks, size_t budget)
+{
+	const bool ready = vg_file_ready(out->interleaved_packets.array, out->interleaved_packets.num, cut, tracks);
+	size_t signal = SIZE_MAX;
+	for (size_t i = 0; i < out->interleaved_packets.num && data_active(out);) {
+		const struct encoder_packet *p = &out->interleaved_packets.array[i];
+		if (vg_after_file_cut(p, cut)) {
+			if (!ready)
+				return;
+			if (p->type == OBS_ENCODER_VIDEO && signal == SIZE_MAX)
+				signal = i;
+			++i;
+		} else {
+			if (!ready) {
+				if (!budget)
+					return;
+				--budget;
+			}
+			deliver_interleaved(out, i, NULL);
+		}
+	}
+	if (signal != SIZE_MAX && data_active(out))
+		deliver_interleaved(out, signal, NULL);
+}
+
+#endif
+
+static bool vg_file_stopping(struct obs_output *out, size_t streamable)
+{
+#ifdef _WIN32
+	if (out->vg_epoch || out->active_delay_ns || !out->vg_initialized || !stopping(out) ||
+	    strcmp(out->info.id, "ffmpeg_muxer") != 0)
+		return false;
+
+	uint8_t buf[64];
+	calldata_t cd;
+	calldata_init_fixed(&cd, buf, sizeof(buf));
+	if (!proc_handler_call(out->context.procs, "vg_file_cut", &cd))
+		return false;
+	if (!data_active(out))
+		return true;
+	const int64_t cut = calldata_int(&cd, "cut");
+	if (!cut)
+		return false;
+	if (cut < 0) {
+		/* Forced while waiting. The muxer refuses this packet and fails. */
+		if (data_active(out) && out->interleaved_packets.num)
+			deliver_interleaved(out, 0, NULL);
+		return true;
+	}
+	unsigned tracks = 0;
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; ++i)
+		if (out->audio_encoders[i])
+			tracks |= 1u << i;
+	const size_t budget = streamable > out->interleaver_max_batch_size + 1 ? 2 : !!streamable;
+	vg_file_send(out, (uint64_t)cut, tracks, budget);
+	return true;
+#else
+	UNUSED_PARAMETER(out);
+	UNUSED_PARAMETER(streamable);
+	return false;
+#endif
+}
+
+static inline void send_interleaved(struct obs_output *output)
+{
+	/* A reordered video stream can reach its system STOP threshold
+	 * before the last AAC units in relative DTS order. The threshold
+	 * packet is a stop signal, never a payload. Hold it until all AAC
+	 * sends returned, then deliver the remaining audio in queue order
+	 * before forwarding that real signal. Never retime either stream. */
+	struct encoder_packet *front = output->interleaved_packets.array;
+	if (output->vg_epoch && front->type == OBS_ENCODER_VIDEO && stopping(output)) {
+		struct vg_drain *d = &obs->audio.drain;
+		const long phase = os_atomic_load_long(&d->phase);
+		if (output->vg_epoch == os_atomic_load_long(&d->epoch) && phase >= VG_CLOSING &&
+		    front->sys_dts_usec >= (int64_t)(d->cut / 1000)) {
+			VGDX("front", output, phase, front->sys_dts_usec, d->cut, output->interleaved_packets.num, 0, 0, 0, 0);
+			/* DONE can race a callback which entered before EOF. Only
+			 * the deferred owner may complete a non-delayed graph. */
+			if (phase != VG_DONE || !output->active_delay_ns)
+				return;
+			size_t sent = 0;
+			for (size_t i = 1; i < output->interleaved_packets.num;) {
+				if (output->interleaved_packets.array[i].type != OBS_ENCODER_AUDIO) {
+					++i;
+					continue;
+				}
+				deliver_interleaved(output, i, NULL);
+				++sent;
+			}
+			blog(LOG_INFO, "[VGDrain.interleave] epoch=%ld sent=%zu", output->vg_epoch, sent);
+		}
+	}
+	deliver_interleaved(output, 0, NULL);
 }
 
 static inline void set_higher_ts(struct obs_output *output, struct encoder_packet *packet)
@@ -2244,6 +2555,115 @@ static inline size_t count_streamable_frames(struct obs_output *output)
 	return eligible;
 }
 
+/* The stop video is a signal only. Audio sorted behind that signal was
+ * already bounded in PCM. It must still pass the ordinary opposing-DTS
+ * test, even when it is the very last unit. Never skip an unready head. */
+static bool vg_next(struct obs_output *out, size_t *index, bool *terminal)
+{
+	if (!out->vg_initialized || !out->interleaved_packets.num)
+		return false;
+
+	struct encoder_packet *p = out->interleaved_packets.array;
+	*index = 0;
+	*terminal = false;
+	if (!has_higher_opposing_ts(out, p))
+		return false;
+	if (p->type == OBS_ENCODER_VIDEO && p->sys_dts_usec >= (int64_t)(obs->audio.drain.cut / 1000)) {
+		for (size_t i = 1; i < out->interleaved_packets.num; ++i) {
+			if (!has_higher_opposing_ts(out, &p[i]))
+				return false;
+			if (p[i].type == OBS_ENCODER_AUDIO) {
+				*index = i;
+				return true;
+			}
+		}
+		*terminal = true;
+	}
+	return true;
+}
+
+static void vg_dispatch_task(void *param);
+
+static void vg_request_dispatch(struct obs_output *out)
+{
+	/* obs_queue_task can call inline on the destination thread. Always
+	 * enqueue here: a notification can itself produce another callback. */
+	if (!os_atomic_compare_swap_long(&out->vg_dispatch, 0, 1))
+		return;
+	obs_output_t *ref = obs_output_get_ref(out);
+	if (ref) {
+		VGDX("ixPost", out, out->vg_epoch, 0, 0, 0, 0, 0, 0, 0);
+		if (os_task_queue_queue_task(obs->destruction_task_thread, vg_dispatch_task, ref))
+			return;
+	}
+	os_atomic_set_long(&out->vg_dispatch, 0);
+	obs_output_release(ref);
+}
+
+static bool vg_kick_output(void *param, obs_output_t *out)
+{
+	if (out->vg_epoch == *(long *)param && flag_video(out) && flag_audio(out) && vg_finalizing(out))
+		vg_request_dispatch(out);
+	return true;
+}
+
+void vg_interleave_eof(long epoch)
+{
+	/* No interleave lock or plugin call while enumerating outputs. */
+	obs_enum_outputs(vg_kick_output, &epoch);
+}
+
+static void vg_dispatch_task(void *param)
+{
+	obs_output_t *out = param;
+	struct vg_lock_sample lock;
+	size_t sent = 0, index = 0;
+	bool terminal = false;
+
+	VGDX("ixRun", out, out->vg_epoch, 0, 0, 0, 0, 0, 0, 0);
+	vg_enter(out, &lock, true);
+	/* A failed PCM cut or AAC EOF cannot authorize a successful file.
+	 * Claim the terminal delivery even without a video threshold. Use
+	 * the encoder failure contract outside the lock, just like payloads. */
+	if (vg_finalizing(out) && obs->audio.drain.failed) {
+		os_atomic_set_long(&out->vg_dispatch, 2);
+		vg_leave(out, &lock);
+		out->info.encoded_packet(out->context.data, NULL);
+		obs_output_release(out);
+		return;
+	}
+	const size_t budget = vg_finalizing(out) && out->vg_initialized ? count_streamable_frames(out) : 0;
+	VGDX("ixReady", out, budget, out->interleaved_packets.num, out->highest_audio_ts,
+	     out->highest_video_ts[0], out->vg_initialized, 0, 0, 0);
+
+	/* The finite prefix at entry is our only credit. Detach exactly one
+	 * packet per step. No interleave lock during observers, pipe I/O or
+	 * helper shutdown. Recheck state and ordering after every call. */
+	while (sent < budget && vg_finalizing(out) && vg_next(out, &index, &terminal)) {
+		if (terminal)
+			os_atomic_set_long(&out->vg_dispatch, 2);
+		deliver_interleaved(out, index, &lock);
+		++sent;
+		vg_enter(out, &lock, true);
+		if (terminal)
+			break;
+	}
+
+	/* A callback during I/O only inserted its packet. Hand off once if
+	 * more became ready, never requeue an unproductive activation. */
+	bool again = false;
+	if (!terminal) {
+		os_atomic_set_long(&out->vg_dispatch, 0);
+		bool next_terminal;
+		again = sent && sent == budget && vg_finalizing(out) && vg_next(out, &index, &next_terminal);
+	}
+	VGDX("ixEnd", out, budget, sent, terminal, again, out->interleaved_packets.num, data_active(out), 0, 0);
+	if (again)
+		vg_request_dispatch(out);
+	vg_leave(out, &lock);
+	obs_output_release(out);
+}
+
 static void interleave_packets(void *data, struct encoder_packet *packet, struct encoder_packet_time *packet_time)
 {
 	struct obs_output *output = data;
@@ -2257,12 +2677,19 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 
 	packet->track_idx = get_encoder_index(output, packet);
 
-	pthread_mutex_lock(&output->interleaved_mutex);
+	struct vg_lock_sample lock;
+	vg_enter(output, &lock, false);
+	if (output->vg_epoch && !output->active_delay_ns &&
+	    (os_atomic_load_long(&output->vg_dispatch) == 2 ||
+	     (os_atomic_load_long(&obs->audio.drain.phase) == VG_DONE && !data_active(output)))) {
+		vg_leave(output, &lock);
+		return;
+	}
 
 	/* if first video frame is not a keyframe, discard until received */
 	if (packet->type == OBS_ENCODER_VIDEO && !output->received_video[packet->track_idx] && !packet->keyframe) {
 		discard_unused_audio_packets(output, packet->dts_usec);
-		pthread_mutex_unlock(&output->interleaved_mutex);
+		vg_leave(output, &lock);
 
 		if (output->active_delay_ns)
 			obs_encoder_packet_release(packet);
@@ -2295,6 +2722,8 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 		check_received(output, packet);
 
 	insert_interleaved_packet(output, &out);
+	VGDX("in", output, out.encoder, out.type, out.pts, out.sys_dts_usec, out.dts_usec,
+	     output->interleaved_packets.num, os_atomic_load_long(&obs->audio.drain.phase), out.track_idx);
 
 	received_video = true;
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
@@ -2310,14 +2739,25 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 				if (initialize_interleaved_packets(output)) {
 					resort_interleaved_packets(output);
 					apply_ept_offsets(output);
-					send_interleaved(output);
+					output->vg_initialized = true;
+					if (vg_finalizing(output))
+						vg_request_dispatch(output);
+					else if (!vg_file_stopping(output, 1))
+						send_interleaved(output);
 				}
 			}
 		} else {
 			set_higher_ts(output, &out);
 
 			size_t streamable = count_streamable_frames(output);
-			if (streamable) {
+			VGDX("eligible", output, streamable, output->interleaver_max_batch_size,
+			     output->highest_audio_ts, output->highest_video_ts[0], output->interleaved_packets.num,
+			     output->interleaved_packets.array[0].sys_dts_usec, output->interleaved_packets.array[0].type,
+			     os_atomic_load_long(&obs->audio.drain.phase));
+			if (vg_finalizing(output)) {
+				if (streamable)
+					vg_request_dispatch(output);
+			} else if (!vg_file_stopping(output, streamable) && streamable) {
 				send_interleaved(output);
 
 				/* If we have more eligible packets queued than we normally should have,
@@ -2328,7 +2768,7 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 		}
 	}
 
-	pthread_mutex_unlock(&output->interleaved_mutex);
+	vg_leave(output, &lock);
 }
 
 static void default_encoded_callback(void *param, struct encoder_packet *packet,
@@ -2338,6 +2778,8 @@ static void default_encoded_callback(void *param, struct encoder_packet *packet,
 
 	if (data_active(output)) {
 		packet->track_idx = get_encoder_index(output, packet);
+		VGDX("direct", output, packet->encoder, packet->type, packet->pts, packet->sys_dts_usec,
+		     packet->dts_usec, 0, 0, packet->track_idx);
 
 		if (packet->type == OBS_ENCODER_VIDEO)
 			notify_packet_callbacks(output, packet, packet_time);
@@ -2488,6 +2930,8 @@ static inline void start_raw_audio(obs_output_t *output)
 
 static void reset_packet_data(obs_output_t *output)
 {
+	output->vg_initialized = false;
+	os_atomic_set_long(&output->vg_dispatch, 0);
 	output->received_audio = false;
 	output->highest_audio_ts = 0;
 
@@ -2602,12 +3046,20 @@ bool obs_output_can_begin_data_capture(const obs_output_t *output, uint32_t flag
 	return can_begin_data_capture(output);
 }
 
+static bool initialize_traced_encoder(obs_encoder_t *encoder, const char *phase)
+{
+	const int64_t begin = vg_startup_begin();
+	const bool ok = obs_encoder_initialize(encoder);
+	vg_startup_end(phase, begin, ok);
+	return ok;
+}
+
 static inline bool initialize_audio_encoders(obs_output_t *output)
 {
 	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
 		obs_encoder_t *audio = output->audio_encoders[i];
 
-		if (audio && !obs_encoder_initialize(audio)) {
+		if (audio && !initialize_traced_encoder(audio, "encoder.audio")) {
 			obs_output_set_last_error(output, obs_encoder_get_last_error(audio));
 			return false;
 		}
@@ -2621,7 +3073,7 @@ static inline bool initialize_video_encoders(obs_output_t *output)
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		obs_encoder_t *video = output->video_encoders[i];
 
-		if (video && !obs_encoder_initialize(video)) {
+		if (video && !initialize_traced_encoder(video, "encoder.video")) {
 			obs_output_set_last_error(output, obs_encoder_get_last_error(video));
 			return false;
 		}
@@ -2686,6 +3138,7 @@ static bool begin_delayed_capture(obs_output_t *output)
 
 	pthread_mutex_lock(&output->interleaved_mutex);
 	reset_packet_data(output);
+	obs_render_store(&output->starting_render_counts, obs_render_load(&obs->video.render_counts));
 	os_atomic_set_bool(&output->delay_capturing, true);
 	pthread_mutex_unlock(&output->interleaved_mutex);
 
@@ -2780,6 +3233,8 @@ static void calculate_batch_size(struct obs_output *output)
 	da_free(intervals);
 }
 
+static void finish_data_capture(obs_output_t *output, bool signal);
+
 bool obs_output_begin_data_capture(obs_output_t *output, uint32_t flags)
 {
 	UNUSED_PARAMETER(flags);
@@ -2803,6 +3258,8 @@ bool obs_output_begin_data_capture(obs_output_t *output, uint32_t flags)
 	if (flag_video(output) && flag_audio(output))
 		pair_encoders(output);
 
+	/* A synchronous start callback can trigger a stop before info.start returns. */
+	obs_render_store(&output->starting_render_counts, obs_render_load(&obs->video.render_counts));
 	os_atomic_set_bool(&output->data_active, true);
 	hook_data_capture(output);
 
@@ -2812,7 +3269,20 @@ bool obs_output_begin_data_capture(obs_output_t *output, uint32_t flags)
 		obs_service_activate(output->service);
 
 	do_output_signal(output, "activate");
-	os_atomic_set_bool(&output->active, true);
+	if (vg_file_capture(output)) {
+		/* A first audio delivery can fail inside hook_data_capture. Finish
+		 * attaching the encoders before starting their teardown. */
+		pthread_mutex_lock(&output->vg_stop_mutex);
+		os_atomic_set_bool(&output->active, true);
+		bool failed = !data_active(output);
+		pthread_mutex_unlock(&output->vg_stop_mutex);
+		if (failed) {
+			finish_data_capture(output, true);
+			return true;
+		}
+	} else {
+		os_atomic_set_bool(&output->active, true);
+	}
 
 	if (reconnecting(output)) {
 		signal_reconnect_success(output);
@@ -2896,10 +3366,27 @@ static void *end_data_capture_thread(void *data)
 	return NULL;
 }
 
+/* The first terminal callback owns the code, the stop signal and the
+ * capture thread. Never hold vg_stop_mutex across callbacks, I/O or joins. */
+static void vg_end_file_capture(obs_output_t *output, int code)
+{
+	pthread_mutex_lock(&output->vg_stop_mutex);
+	if (!data_active(output)) {
+		pthread_mutex_unlock(&output->vg_stop_mutex);
+		return;
+	}
+	os_event_reset(output->stopping_event);
+	output->stop_code = code;
+	os_atomic_set_bool(&output->data_active, false);
+	bool activated = active(output);
+	pthread_mutex_unlock(&output->vg_stop_mutex);
+
+	if (activated)
+		finish_data_capture(output, true);
+}
+
 static void obs_output_end_data_capture_internal(obs_output_t *output, bool signal)
 {
-	int ret;
-
 	if (!obs_output_valid(output, "obs_output_end_data_capture"))
 		return;
 
@@ -2924,6 +3411,12 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 	}
 
 	os_atomic_set_bool(&output->data_active, false);
+	finish_data_capture(output, signal);
+}
+
+static void finish_data_capture(obs_output_t *output, bool signal)
+{
+	int ret;
 
 	if (flag_video(output))
 		log_frame_info(output);
@@ -2949,7 +3442,10 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 
 void obs_output_end_data_capture(obs_output_t *output)
 {
-	obs_output_end_data_capture_internal(output, true);
+	if (output && vg_file_capture(output))
+		vg_end_file_capture(output, OBS_OUTPUT_SUCCESS);
+	else
+		obs_output_end_data_capture_internal(output, true);
 }
 
 static void *reconnect_thread(void *param)
@@ -3044,6 +3540,11 @@ void obs_output_signal_stop(obs_output_t *output, int code)
 {
 	if (!obs_output_valid(output, "obs_output_signal_stop"))
 		return;
+
+	if (vg_file_capture(output)) {
+		vg_end_file_capture(output, code);
+		return;
+	}
 
 	output->stop_code = code;
 

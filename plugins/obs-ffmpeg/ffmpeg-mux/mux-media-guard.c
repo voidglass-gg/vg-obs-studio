@@ -25,7 +25,10 @@ struct vg_media_guard {
 	uint64_t hash_ns, trailer_started;
 	const char *index_failure;
 	DWORD write_error;
-	bool trailer, inject_short;
+	bool trailer;
+#ifdef VOIDGLASS_TEST_FAULTS
+	bool inject_short;
+#endif
 };
 
 static bool seek_file(HANDLE file, uint64_t pos)
@@ -118,6 +121,7 @@ static void track_bytes(struct vg_media_guard *g, uint64_t pos, const uint8_t *d
 	}
 }
 
+#ifdef VOIDGLASS_TEST_FAULTS
 /* A separate file object takes a byte-range lock. The suffix WriteFile
  * must fail in the filesystem after a real, successful prefix transfer. */
 static bool write_locked_suffix(struct vg_media_guard *g, const uint8_t *buf, DWORD size, DWORD *written)
@@ -148,6 +152,7 @@ static bool write_locked_suffix(struct vg_media_guard *g, const uint8_t *buf, DW
 	SetLastError(error);
 	return !!ok;
 }
+#endif
 
 static int write_packet(void *opaque, const uint8_t *buf, int size)
 {
@@ -156,10 +161,13 @@ static int write_packet(void *opaque, const uint8_t *buf, int size)
 		return AVERROR(EIO);
 	DWORD n = 0;
 	bool ok = seek_file(g->writer, g->position);
+#ifdef VOIDGLASS_TEST_FAULTS
 	if (ok && g->trailer && g->inject_short && size > 1) {
 		g->inject_short = false;
 		ok = write_locked_suffix(g, buf, (DWORD)size, &n);
-	} else if (ok) {
+	} else
+#endif
+	if (ok) {
 		ok = !!WriteFile(g->writer, buf, (DWORD)size, &n, NULL);
 	}
 	const DWORD error = ok ? 0 : GetLastError();
@@ -296,12 +304,14 @@ int vg_guard_open(struct vg_media_guard **owner, AVFormatContext *fmt, const cha
 	g->tail = malloc(LEAF);
 	if (!g->sha || !g->tail)
 		g->index_failure = "media-hash-allocation";
+#ifdef VOIDGLASS_TEST_FAULTS
 	const char *inject = getenv("VOIDGLASS_TEST_GUARD_SHORT_WRITE");
 	const char *base = path;
 	for (const char *p = path; *p; ++p)
 		if (*p == '/' || *p == '\\')
 			base = p + 1;
 	g->inject_short = inject && (!strcmp(inject, "1") || !_stricmp(inject, base));
+#endif
 	return 0;
 }
 

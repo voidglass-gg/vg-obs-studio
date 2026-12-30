@@ -62,23 +62,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "common_utils.h"
 #include <obs-module.h>
 #include <string>
-#include <atomic>
+#include <memory>
 
 #define do_log(level, format, ...) blog(level, "[qsv encoder: '%s'] " format, "msdk_impl", ##__VA_ARGS__)
 
-mfxIMPL impl = MFX_IMPL_HARDWARE_ANY;
-mfxVersion ver = {{0, 1}}; // for backward compatibility
-std::atomic<bool> is_active{false};
-
-void qsv_encoder_version(unsigned short *major, unsigned short *minor)
-{
-	*major = ver.Major;
-	*minor = ver.Minor;
-}
-
 qsv_t *qsv_encoder_open(qsv_param_t *pParams, enum qsv_codec codec, bool useTexAlloc)
-{
-	QSV_Encoder_Internal *pEncoder = new QSV_Encoder_Internal(ver, useTexAlloc);
+try {
+	auto pEncoder = std::make_unique<QSV_Encoder_Internal>(useTexAlloc);
 	mfxStatus sts = pEncoder->Open(pParams, codec);
 	if (sts != MFX_ERR_NONE) {
 
@@ -100,6 +90,7 @@ qsv_t *qsv_encoder_open(qsv_param_t *pParams, enum qsv_codec codec, bool useTexA
 			WARN_ERR(MFX_ERR_LOCK_MEMORY, "failed to lock the memory block "
 						      "(external allocator).");
 			WARN_ERR(MFX_ERR_UNSUPPORTED, "Unsupported configurations, parameters, or features");
+			WARN_ERR(MFX_ERR_INCOMPATIBLE_VIDEO_PARAM, "Unexpected codec returned by QSV");
 			WARN_ERR(MFX_ERR_INVALID_VIDEO_PARAM, "Incompatible video parameters detected");
 			WARN_ERR(MFX_WRN_VIDEO_PARAM_CHANGED, "The decoder detected a new sequence header in the "
 							      "bitstream. Video parameters may have changed.");
@@ -126,14 +117,13 @@ qsv_t *qsv_encoder_open(qsv_param_t *pParams, enum qsv_codec codec, bool useTexA
 #undef WARN_ERR
 #undef WARN_ERR_IMPL
 
-		delete pEncoder;
-		if (pEncoder) {
-			is_active.store(false);
-		}
 		return NULL;
 	}
 
-	return (qsv_t *)pEncoder;
+	return (qsv_t *)pEncoder.release();
+} catch (const std::bad_alloc &) {
+	do_log(LOG_WARNING, "Unable to allocate QSV encoder resources");
+	return NULL;
 }
 
 int qsv_encoder_headers(qsv_t *pContext, uint8_t **pSPS, uint8_t **pPPS, uint16_t *pnSPS, uint16_t *pnPPS)
@@ -200,10 +190,6 @@ int qsv_encoder_close(qsv_t *pContext)
 {
 	QSV_Encoder_Internal *pEncoder = (QSV_Encoder_Internal *)pContext;
 	delete pEncoder;
-
-	if (pEncoder) {
-		is_active.store(false);
-	}
 
 	return 0;
 }
